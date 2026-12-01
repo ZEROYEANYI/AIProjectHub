@@ -1,0 +1,35 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "allow_remote": false
+  },
+  "database": "data/projecthub.db",
+  "log_dir": "logs",
+  "task_policy": {
+    "allow_unregistered_projects": false,
+    "allow_ai_delete": false,
+    "require_scopes": false,
+    "allow_desktop_notifications": true
+  },
+  "projects": [
+    {
+      "id": "example",
+      "name": "示例项目",
+      "code_prefix": "EX",
+      "description": "复制本文件为 projects.json 后，把路径改成自己的项目。",
+      "root": "C:/path/to/project",
+      "repos": [
+        {
+          "id": "main",
+          "name": "主仓库",
+          "path": "C:/path/to/project"
+        }
+      ],
+      "handoff_dir": null,
+      "handoff_template_dir": null,
+      "handoff_files": [],
+      "docs": []
+    }
+  ]
+}

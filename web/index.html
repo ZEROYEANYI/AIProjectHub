@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>ProjectHub · AI 项目中枢</title>
+  <script>
+    // 在样式表加载前确定主题，避免首屏先画出另一套颜色。
+    (function () {
+      var choice = "system";
+      try { choice = localStorage.getItem("projecthub.theme") || "system"; } catch (err) { /* 隐私模式 */ }
+      if (["light", "dark", "system"].indexOf(choice) < 0) choice = "system";
+      var dark = choice === "dark" || (choice === "system" &&
+        window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document.documentElement.dataset.themeChoice = choice;
+    })();
+  </script>
+  <link rel="stylesheet" href="/style.css?v=20261201d">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">PH</span>
+      <div>
+        <h1>ProjectHub</h1>
+        <p class="brand-sub">本地项目、任务与 AI-HANDOFF 交接的通用管理中枢</p>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="主导航">
+      <button class="tab is-active" data-view="overview">总览</button>
+      <button class="tab" data-view="tasks">任务</button>
+      <button class="tab" data-view="handoffs">交接记录</button>
+      <button class="tab" data-view="settings">设置</button>
+    </nav>
+    <div class="topbar-right">
+      <span id="health-dot" class="dot" title="服务状态"></span>
+      <span id="generated-at" class="muted"></span>
+      <label class="theme-picker" title="切换主题">
+        <span>主题</span>
+        <select id="theme-select" aria-label="界面主题">
+          <option value="system">跟随系统</option>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+        </select>
+      </label>
+      <button id="help-btn" class="btn btn-ghost" type="button" aria-haspopup="dialog">帮助</button>
+      <button id="refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+    </div>
+  </header>
+
+  <div id="error-banner" class="banner banner-error" hidden>
+    <strong>操作失败</strong>
+    <span id="error-text"></span>
+    <button id="error-close" class="banner-close" type="button" aria-label="关闭">×</button>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+
+  <main class="layout">
+    <!-- 总览 -->
+    <section id="view-overview" class="view">
+      <div class="stat-grid">
+        <article class="stat"><span class="stat-label">项目</span><strong id="stat-projects">–</strong></article>
+        <article class="stat"><span class="stat-label">任务总数</span><strong id="stat-tasks">–</strong></article>
+        <article class="stat stat-accent"><span class="stat-label">进行中</span><strong id="stat-progress">–</strong></article>
+        <article class="stat stat-warn"><span class="stat-label">待审查</span><strong id="stat-review">–</strong></article>
+        <article class="stat stat-ok"><span class="stat-label">已完成</span><strong id="stat-done">–</strong></article>
+      </div>
+
+      <div class="section-head">
+        <h2>项目</h2>
+        <span class="muted">数据来自 config/projects.json 与只读 Git 查询</span>
+      </div>
+      <div id="project-grid" class="project-grid">
+        <div class="empty">正在读取项目…</div>
+      </div>
+
+      <div class="section-head recent-head">
+        <h2>最近更新</h2>
+        <div class="recent-controls">
+          <label>显示
+            <input id="recent-count" type="number" min="1" max="99" step="1" value="5" inputmode="numeric" aria-label="最近更新显示条数（1-99）">
+          </label>
+          <label>项目
+            <select id="recent-project" aria-label="最近更新固定项目">
+              <option value="">全部</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div id="recent-tasks" class="recent-list" aria-live="polite"></div>
+    </section>
+
+    <!-- 任务 -->
+    <section id="view-tasks" class="view" hidden>
+      <div class="section-head">
+        <h2>任务</h2>
+        <div class="actions">
+          <button id="sync-handoff-btn" class="btn btn-ghost" type="button">同步交接记录</button>
+          <button id="delete-completed-btn" class="btn btn-ghost" type="button" hidden>清理已完成（0）</button>
+          <button id="archive-completed-btn" class="btn btn-ghost" type="button" hidden>归档已完成（0）</button>
+          <button id="task-backups-btn" class="btn btn-ghost" type="button">备份记录</button>
+          <button id="new-task-btn" class="btn btn-primary" type="button">＋ 新建任务</button>
+        </div>
+      </div>
+
+      <div class="filters">
+        <label>项目
+          <select id="filter-project"><option value="">全部</option></select>
+        </label>
+        <label>状态
+          <select id="filter-status">
+            <option value="">全部</option>
+            <option>待规划</option><option>待执行</option><option>进行中</option>
+            <option>待审查</option><option>待体验</option><option>阻塞</option>
+            <option>已完成</option><option>已取消</option><option>待核实</option>
+          </select>
+        </label>
+        <label>优先级
+          <select id="filter-priority">
+            <option value="">全部</option><option>高</option><option>中</option><option>低</option>
+          </select>
+        </label>
+        <label class="grow">搜索
+          <input id="filter-query" type="search" placeholder="任务名称 / ID / 描述">
+        </label>
+        <label class="check" style="align-self:end">
+          <input type="checkbox" id="filter-archived">
+          归档区
+        </label>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th style="width:92px">ID</th>
+              <th style="width:120px">项目</th>
+              <th>标题</th>
+              <th style="width:120px">状态</th>
+              <th style="width:80px">优先级</th>
+              <th style="width:90px">执行者</th>
+              <th style="width:160px">更新时间</th>
+              <th style="width:168px"></th>
+            </tr>
+          </thead>
+          <tbody id="task-rows"></tbody>
+        </table>
+        <div id="task-empty" class="empty" hidden>没有符合条件的任务。</div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section id="view-settings" class="view" hidden>
+      <div class="section-head">
+        <h2>设置</h2>
+        <span class="hint">设置立即写入本机配置；主题与最近更新偏好只保存在当前浏览器。</span>
+      </div>
+      <div class="settings-grid">
+        <article class="settings-card">
+          <h3>安全策略</h3>
+          <label class="check">
+            <input type="radio" name="security-mode" value="light">
+            轻量：允许无项目任务与 AI 授权删除
+          </label>
+          <label class="check">
+            <input type="radio" name="security-mode" value="standard">
+            标准：关闭两项放行，新任务要求声明修改范围
+          </label>
+          <p class="hint">轻量适合单人本机快速建单；标准适合并行 Agent。任何模式下删除仍要求明确授权，留言不授予执行权。</p>
+        </article>
+        <article class="settings-card">
+          <h3>任务开关</h3>
+          <label class="check"><input type="checkbox" id="allow-unregistered"> 允许无项目任务</label>
+          <p class="hint">关闭时，API 创建未登记项目的任务必须带 project 元数据并自动登记；开启后允许 project_id 不存在或为空。</p>
+          <label class="check"><input type="checkbox" id="allow-ai-delete"> 允许 AI 在明确授权后删除任务</label>
+          <p class="hint">开启只是允许走授权流程，本身不是删除授权；删除仍要求预览绑定实例、项目、任务号与 revision。</p>
+          <label class="check"><input type="checkbox" id="require-scopes"> 新任务默认要求修改范围</label>
+          <p class="hint">关闭时新任务按 legacy 处理；已声明范围的任务始终检查冲突。</p>
+        </article>
+        <article class="settings-card">
+          <h3>桌面提醒</h3>
+          <label class="check"><input type="checkbox" id="allow-desktop-notifications"> 允许桌面弹出提醒</label>
+          <p class="hint">关闭只停止新的 Windows 桌面弹窗，不影响看板里的待审查状态、托盘状态与手动打开；重新开启只提醒之后的新事件，不补历史。</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 交接记录 -->
+    <section id="view-handoffs" class="view" hidden>
+      <div class="section-head">
+        <h2>AI-HANDOFF 交接记录</h2>
+        <div class="actions">
+          <select id="handoff-project"><option value="">全部项目</option></select>
+          <button id="handoff-sync-btn" class="btn btn-primary" type="button">扫描并同步</button>
+        </div>
+      </div>
+      <p class="hint">
+        这里只读展示现有 AI-HANDOFF 的请求与报告。扫描不会修改原文件；导入只会在 ProjectHub 数据库里建立对应任务。
+      </p>
+      <div id="handoff-conflicts" class="conflict-panel" hidden></div>
+      <div id="handoff-list" class="handoff-list">
+        <div class="empty">正在扫描交接记录…</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 新建任务 -->
+  <dialog id="task-dialog" class="dialog">
+    <form id="task-form" method="dialog">
+      <h2>新建任务</h2>
+      <div class="form-grid">
+        <label>项目 *
+          <select id="form-project"></select>
+        </label>
+        <label>优先级
+          <select id="form-priority"><option>高</option><option selected>中</option><option>低</option></select>
+        </label>
+        <label>执行 Agent
+          <select id="form-agent"><option>未指派</option><option>DSH</option><option>Codex</option><option>人工</option></select>
+        </label>
+        <label>初始状态
+          <select id="form-status">
+            <option>待规划</option><option selected>待执行</option><option>进行中</option>
+            <option>待审查</option><option>待体验</option><option>阻塞</option>
+          </select>
+        </label>
+        <label class="span-2">任务名称 *
+          <input id="form-title" maxlength="200" required placeholder="一句话说明要做什么">
+        </label>
+        <label class="span-2">任务描述 *
+          <textarea id="form-description" rows="5" required placeholder="背景、范围、验收标准"></textarea>
+        </label>
+        <label class="span-2">备注
+          <textarea id="form-notes" rows="2" placeholder="可选"></textarea>
+        </label>
+        <label class="span-2 check">
+          <input id="form-with-handoff" type="checkbox">
+          同时生成 AI-HANDOFF 请求（要求主仓工作区干净）
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="task-cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="task-submit">创建任务</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 编辑任务 -->
+  <dialog id="edit-dialog" class="dialog">
+    <form id="edit-form" method="dialog">
+      <h2>编辑任务</h2>
+      <div id="edit-conflict" class="conflict-note" hidden>
+        <strong>任务已被外部修改</strong>
+        <span id="edit-conflict-text"></span>
+        <div class="dialog-actions" style="justify-content:flex-start">
+          <button type="button" class="btn btn-sm" id="edit-reload">保留草稿并载入最新</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="edit-discard">放弃修改</button>
+        </div>
+      </div>
+      <div class="form-grid">
+        <label class="span-2">任务名称 *
+          <input id="edit-title" maxlength="200" required>
+        </label>
+        <label>优先级
+          <select id="edit-priority"><option>高</option><option>中</option><option>低</option></select>
+        </label>
+        <label>执行 Agent
+          <select id="edit-agent"><option>未指派</option><option>DSH</option><option>Codex</option><option>人工</option></select>
+        </label>
+        <label class="span-2">任务描述
+          <textarea id="edit-description" rows="6"></textarea>
+        </label>
+        <label class="span-2">备注
+          <textarea id="edit-notes" rows="3"></textarea>
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="edit-cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="edit-save">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 帮助 / 关于 -->
+  <dialog id="help-dialog" class="dialog">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2>帮助 / 关于</h2>
+        <button type="submit" class="btn btn-ghost" aria-label="关闭帮助">关闭</button>
+      </div>
+      <div class="help-body">
+        <div class="help-status-row">
+          <span class="badge" id="help-version">正在读取版本…</span>
+          <span class="dot" id="help-dot"></span>
+          <span class="muted" id="help-root"></span>
+        </div>
+        <p id="help-message" class="hint">正在连接本机服务…</p>
+        <div class="help-grid">
+          <div>
+            <h3>本机使用</h3>
+            <p>ProjectHub 只监听回环地址，默认打开 <code>http://127.0.0.1:8765</code>。其他设备无法访问，也不需要账户或云端服务。</p>
+          </div>
+          <div>
+            <h3>便携包启动</h3>
+            <p>在解压目录运行 <code>scripts\start.ps1</code>，或双击项目根目录/桌面的 ProjectHub 快捷方式。停止用 <code>scripts\stop.ps1</code>。</p>
+          </div>
+          <div>
+            <h3>项目与任务</h3>
+            <p>项目路径写在 <code>config/projects.json</code>；任务保存在本机 SQLite。首次使用可先登记一个项目，再到「任务」页新建第一条。</p>
+          </div>
+          <div>
+            <h3>离线时</h3>
+            <p>版本与项目数据都来自本机服务。若页面提示无法连接，请确认服务窗口仍在运行，然后刷新。</p>
+          </div>
+          <div>
+            <h3>源码与发布</h3>
+            <p><a href="https://github.com/ZEROYEANYI/AIProjectHub" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://github.com/ZEROYEANYI/AIProjectHub/releases" target="_blank" rel="noopener">发布页</a></p>
+          </div>
+        </div>
+        <p class="hint" id="help-offline" hidden>当前无法连接 ProjectHub 服务，版本暂不可读取。请先启动服务，再重新打开帮助。</p>
+      </div>
+      <div class="dialog-actions">
+        <a id="help-readme" class="btn btn-ghost" target="_blank" rel="noopener" hidden>打开 README</a>
+        <button type="submit" class="btn btn-primary">知道了</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 任务详情 -->
+  <dialog id="backup-dialog" class="dialog dialog-wide">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2>任务备份</h2>
+        <button type="submit" class="btn btn-ghost">关闭</button>
+      </div>
+    </form>
+    <div id="backup-list" class="collab-list"><div class="empty">读取中…</div></div>
+    <p class="hint">备份只保存在本机 <code>data/backups/tasks</code>，包含任务正文和已有报告，不上传、不扫描项目文件。</p>
+  </dialog>
+
+  <dialog id="detail-dialog" class="dialog dialog-wide">
+    <div class="dialog-head">
+      <h2 id="detail-title">任务详情</h2>
+      <button type="button" class="btn btn-ghost" id="detail-edit">编辑</button>
+      <button type="button" class="btn btn-ghost" id="detail-close">关闭</button>
+    </div>
+    <div id="detail-body" class="detail-body"><div class="empty">读取中…</div></div>
+  </dialog>
+
+  <script src="/app.js?v=20261201e"></script>
+</body>
+</html>

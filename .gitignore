@@ -1,0 +1,22 @@
+# 运行时数据与日志，不提交
+config/projects.json
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/reports/
+logs/*.log
+logs/*.log.*
+backups/
+dist/
+*.lnk
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
