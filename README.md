@@ -211,6 +211,7 @@ Copy-Item config\projects.example.json config\projects.json
 | 待执行 | 任务已经明确 |
 | 进行中 | Agent 正在实现 |
 | 待审查 | 实现已提交，需要审查 |
+| 需返工 | 审查退回，返工内容在任务详情顶部；回交后转历史 |
 | 待体验 | 需要人工实际体验 |
 | 阻塞 | 遇到问题无法继续 |
 | 已完成 | 验收完成 |
@@ -380,6 +381,7 @@ POST   /api/tasks               # 创建；未知项目可按策略拒绝或带 
 PATCH  /api/tasks/{id}          # 可带 expected_revision 做条件更新
 DELETE /api/tasks/{id}          # 逻辑删除
 POST   /api/tasks/{id}/claim    # 条件领取，operation_id 必填
+POST   /api/tasks/{id}/rework   # 待审查 → 需返工，原子保存返工内容
 POST   /api/tasks/{id}/report   # 幂等回交；同 ID 不同摘要/已改报告返回 409
 POST   /api/tasks/{id}/handoff
 POST   /api/handoffs/sync
@@ -402,6 +404,7 @@ POST   /api/projects/{id}/verification-owner
 - 每个任务有单调递增的 `revision`（初始 0，每次成功写入 +1）。
 - `PATCH /api/tasks/{id}` 可带 `expected_revision`；服务端在同一个写事务里比对，不一致返回 409 `version_conflict`，`details.current_revision` 与 `details.task` 给出当前值。不带该字段时保持旧行为。
 - `POST /api/tasks/{id}/claim`，body `{"expected_revision": n, "agent": "DSH", "operation_id": "<稳定标识>"}`：事务内校验任务未删除、状态属于 `待规划/待执行/阻塞`、执行者属于 `DSH/未指派`、版本一致；成功后置 `进行中`、`assigned_agent=DSH`、`claim_operation_id=<标识>`、`revision+1`。冲突码：`already_claimed`、`not_assignable`、`invalid_state`、`version_conflict`。只有同一 `operation_id` 的重试返回 `duplicate: true`，不再写库；同 agent 但换了新 id 视为并发领取，返回 409 `already_claimed`。客户端**必须显式传唯一 operation_id**，不能再由“任务号+revision”自动生成，否则两个客户端会撞成同一个幂等键。
+- `POST /api/tasks/{id}/rework`，body `{"note", "expected_revision"}`：只允许从 `待审查` 退回 `需返工`；退回后用户可在详情里点「编辑」手动改写当前返工要求（`PATCH /api/tasks/{id}` 带 `rework_note` 与 `expected_revision`，仅 `需返工` 状态允许，去空白必填、≤4000 字、`revision+1`）；`note` 去空白后必填（≤4000 字），与状态在同一事务保存，执行者不变，`revision+1`。重新领取必须使用新的 `operation_id`（复用上一轮的返回 409 `operation_reused`）；回交时返工内容移入 `notes` 历史并清空当前返工栏，原任务号、描述与旧报告保留。
 - `POST /api/tasks/{id}/report`，body `{"operation_id", "expected_revision", "summary", "report_path", "evidence": [...], "status": "待审查", "note"}`：同一 `operation_id` 且摘要、报告路径、报告文件 SHA-256 全部一致时幂等（返回已存在结果，`duplicate: true`）；摘要不同、路径不同或已受理报告被改动则返回 409 `report_operation_conflict`，不改文件、不改备注。版本不符 409；`已完成/已取消` 不可回交；`report_path` 与 `evidence` 必须真实存在且位于允许读取的目录（项目根/文档/交接目录/`data/reports`）。成功后写 `report_path`、在 `notes` 追加结构化回交块、置 `待审查`、`revision+1`，不覆盖旧备注。
 - 运行端点记录：服务成功监听后原子写入 `%LOCALAPPDATA%\ProjectHub\run-endpoint.json`（`PROJECTHUB_ENDPOINT` 可覆盖路径；非 Windows 用 `~/.projecthub/`），字段含 `schema/app/version/instance_id/root_dir/host/port/url/pid/started_at/reports_dir`；同目录 `endpoints/<instance_id>.json` 另存每个实例一份，便于识别多开；服务退出时只删除本实例记录。`scripts\stop.ps1` 在停止本目录实例后也会按 `instance_id` 清理这两处记录（只删属于该实例的，保留其他实例），无监听时也会清理本目录遗留的死记录。客户端扫描两处、按 URL 去重，发现多个可连实例时报告 `multi_instance` 并要求用户用 `--endpoint` 指定，不自动挑选。
 - 回交报告与证据默认放在 `data\reports\<任务号>\`（已被 `.gitignore` 忽略）。
@@ -457,7 +460,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-dist.ps1
 
 输出 `dist\ProjectHub-<版本>-win.zip`，包内同时生成 `DIST_MANIFEST.txt`（文件清单与 SHA-256）。
 
-当前 1.5.4 正式包：`dist\ProjectHub-1.5.4-win.zip`（36 个条目，含 `LICENSE`）。最终字节数与 SHA-256 以 GitHub Release 页和交付报告为准；包内 `DIST_MANIFEST.txt` 列出 35 个文件的哈希与大小，可逐项复核。旧 1.5.4 包保留为 `ProjectHub-1.5.4-win-pre-0018.zip`，rc1 保留为 `ProjectHub-1.5.4-win-rc1.zip`。分发清单只包含通用代码、页面、启动/停止/快捷方式/备份脚本、示例配置、README、MIT `LICENSE`、测试，以及 `dsh-skill\projecthub`（DSH skill 及其安装脚本），**不包含**：
+当前 1.5.5 正式包：`dist\ProjectHub-1.5.5-win.zip`（36 个条目，含 `LICENSE`）。最终字节数与 SHA-256 以 GitHub Release 页和交付报告为准；包内 `DIST_MANIFEST.txt` 列出 35 个文件的哈希与大小，可逐项复核。旧 1.5.4 包保留为 `ProjectHub-1.5.4-win-pre-0018.zip`，rc1 保留为 `ProjectHub-1.5.4-win-rc1.zip`。分发清单只包含通用代码、页面、启动/停止/快捷方式/备份脚本、示例配置、README、MIT `LICENSE`、测试，以及 `dsh-skill\projecthub`（DSH skill 及其安装脚本），**不包含**：
 
 - 本机 `config\projects.json`
 - `data\`、`logs\`、`backups\`、`dist\`
@@ -546,6 +549,6 @@ ProjectHub 自有代码与脚本以 **MIT License** 发布，许可证全文见�
 
 - 源码仓库：<https://github.com/ZEROYEANYI/AIProjectHub>
 - 发布页：<https://github.com/ZEROYEANYI/AIProjectHub/releases>
-- 正式包：`ProjectHub-1.5.4-win.zip`
+- 正式包：`ProjectHub-1.5.5-win.zip`
 
 分发包只包含 ProjectHub 自有代码、页面、脚本、示例配置、测试和 DSH Skill，不包含本机 `config/projects.json`、数据库、日志、备份、历史报告、凭据或本机绝对路径。第三方运行时（Python、Git、Windows PowerShell）不随包分发，仍按其自身许可证使用。

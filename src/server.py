@@ -39,7 +39,7 @@ from project_manager import ConfigError, ProjectManager  # noqa: E402
 from task_manager import TaskError, TaskManager  # noqa: E402
 
 APP_NAME = "ProjectHub"
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.5"
 ENDPOINT_SCHEMA = 1
 MAX_BODY = 1 << 20
 MAX_INLINE_FILE = 10 << 20
@@ -701,7 +701,7 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
                 editable = {
                     k: body[k] for k in (
                         "title", "description", "priority", "status", "assigned_agent",
-                        "notes", "report_path", "review_tier", "scope_policy",
+                        "notes", "report_path", "review_tier", "scope_policy", "rework_note",
                     ) if k in body
                 }
                 if not editable:
@@ -752,6 +752,16 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
                 scope=scope,
             )
             return self._json(201, {"ok": True, "approval": approval})
+
+        if method == "POST" and len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "rework":
+            task_id = parts[2].upper()
+            body = self._body()
+            task = app.tasks.rework(
+                task_id,
+                str(body.get("note") or ""),
+                _optional_int(body, "expected_revision"),
+            )
+            return self._json(200, {"ok": True, "task": task})
 
         if method == "POST" and len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "claim":
             task_id = parts[2].upper()

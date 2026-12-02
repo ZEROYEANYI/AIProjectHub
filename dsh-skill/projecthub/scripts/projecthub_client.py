@@ -493,6 +493,7 @@ def format_preview(task: dict[str, Any], cwd: str, matched_root: str, reports_di
         f"工作目录：{cwd}",
         f"匹配登记根：{matched_root or '（显式指定，未匹配到登记根）'}",
         f"目标：{task.get('title')}",
+        *([f"返工内容（本轮要求）：{task.get('rework_note')}"] if task.get("rework_note") else []),
         f"范围/说明：{task.get('description') or '（任务未填写说明）'}",
         "验收：" + ("；".join(acceptance) if acceptance else "（任务未单独列出验收标准，按目标与说明执行）"),
         f"当前 revision：{task.get('revision')}",
@@ -509,6 +510,8 @@ def show_task(task: dict[str, Any]) -> str:
         f"项目 {task.get('project_id')} · 优先级 {task.get('priority')} · 执行者 {task.get('assigned_agent')}",
         f"revision {task.get('revision')} · 更新 {task.get('updated_at')}",
     ]
+    if task.get("rework_note"):
+        lines.append("返工内容（本轮要求）：\n" + str(task["rework_note"]).strip())
     if task.get("report_path"):
         lines.append(f"报告：{task.get('report_path')}")
     if task.get("description"):

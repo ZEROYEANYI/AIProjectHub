@@ -686,8 +686,9 @@ class MigrationTests(BaseCase):
         self.assertIn("delete_operation_id", task_cols)
         self.assertIn("archived_at", task_cols)
         self.assertIn("review_tier", task_cols)
+        self.assertIn("rework_note", task_cols)
         self.assertIn("identity_key", handoff_cols)
-        self.assertEqual(version, 10)
+        self.assertEqual(version, 11)
         self.assertIn("approvals", tables)
         self.assertEqual(app.db.health()["migration_conflicts"], 0)
         self.assertEqual(identity, "pkg:" + os.path.basename(done))
@@ -1133,6 +1134,21 @@ class HttpTests(BaseCase):
         self.httpd.server_close()
         super().tearDown()
 
+    def test_rework_http_round_trip(self) -> None:
+        task = self.app.tasks.create(project_id="beta", title="HTTP 返工")
+        self.app.tasks.update(task["task_id"], {"status": "待审查"}, expected_revision=0)
+        status, body = self.json_call(
+            f"/api/tasks/{task['task_id']}/rework", "POST",
+            {"note": "HTTP 层返工内容", "expected_revision": 1},
+            {"X-ProjectHub": "1"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["task"]["status"], "需返工")
+        self.assertEqual(body["task"]["rework_note"], "HTTP 层返工内容")
+        status, listing = self.json_call("/api/tasks?status=" + urllib.parse.quote("需返工"))
+        self.assertEqual(status, 200)
+        self.assertIn(task["task_id"], [t["task_id"] for t in listing["tasks"]])
+
     def test_health_overview_and_static(self) -> None:
         status, _, raw = self.call("/")
         self.assertEqual(status, 200)
@@ -1144,7 +1160,7 @@ class HttpTests(BaseCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["app"], "ProjectHub")
-        self.assertEqual(body["version"], "1.5.4")
+        self.assertEqual(body["version"], "1.5.5")
         self.assertTrue(body["instance_id"])
         self.assertEqual(body["root_dir"], os.path.abspath(self.fx.root))
         self.assertEqual(body["config"], os.path.abspath(os.path.join(self.fx.root, "config", "projects.json")))
@@ -2009,6 +2025,128 @@ class ApprovalContractTests(BaseCase):
         )
         self.assertEqual(reported["status"], "待审查")
         self.assertIn("自验结果", reported["notes"])
+
+
+class TaskReworkTests(BaseCase):
+    """HUB-0021：退回返工的状态流转、返工内容与 operation_id 轮换。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.app = self.fx.app()
+        self.report = os.path.join(self.fx.root, "rework-report.md")
+        with open(self.report, "w", encoding="utf-8") as fh:
+            fh.write("# 报告\n")
+
+    def _claimed_then_reviewed(self):
+        task = self.app.tasks.create(project_id="beta", title="返工任务", description="原始说明")
+        self.app.tasks.claim(task["task_id"], 0, "claim-round-1")
+        reviewed, _ = self.app.tasks.report(
+            task["task_id"], "report-round-1", 1, "第一轮完成", self.report
+        )
+        return reviewed
+
+    def test_rework_requires_note_review_status_and_revision(self) -> None:
+        task = self._claimed_then_reviewed()
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.rework(task["task_id"], "   ", task["revision"])
+        self.assertEqual(ctx.exception.code, "missing_rework_note")
+        draft = self.app.tasks.create(project_id="beta", title="进行中", status="进行中")
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.rework(draft["task_id"], "问题", draft["revision"])
+        self.assertEqual(ctx.exception.code, "invalid_state")
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.rework(task["task_id"], "问题", task["revision"] + 5)
+        self.assertEqual(ctx.exception.code, "version_conflict")
+
+    def test_rework_saves_note_and_keeps_assignee_and_description(self) -> None:
+        task = self._claimed_then_reviewed()
+        note = "问题：导出无反馈；期望：先校验再提交；复验：提示与文件生成"
+        updated = self.app.tasks.rework(task["task_id"], note, task["revision"])
+        self.assertEqual(updated["status"], "需返工")
+        self.assertEqual(updated["rework_note"], note)
+        self.assertEqual(updated["revision"], task["revision"] + 1)
+        self.assertEqual(updated["assigned_agent"], "DSH")
+        self.assertEqual(updated["description"], "原始说明")
+        self.assertEqual(updated["report_path"], task["report_path"])
+
+    def test_reclaim_rejects_old_operation_and_report_moves_note_to_history(self) -> None:
+        task = self._claimed_then_reviewed()
+        note = "问题：缺少导出入口"
+        self.app.tasks.rework(task["task_id"], note, task["revision"])
+
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.claim(task["task_id"], task["revision"] + 1, "claim-round-1")
+        self.assertEqual(ctx.exception.code, "operation_reused")
+
+        claimed, duplicate = self.app.tasks.claim(task["task_id"], task["revision"] + 1, "claim-round-2")
+        self.assertFalse(duplicate)
+        self.assertEqual(claimed["status"], "进行中")
+        self.assertEqual(claimed["rework_note"], note)
+
+        reported, _ = self.app.tasks.report(
+            claimed["task_id"], "report-round-2", claimed["revision"], "第二轮完成", self.report
+        )
+        self.assertEqual(reported["status"], "待审查")
+        self.assertIsNone(reported["rework_note"])
+        self.assertIn("返工内容（本轮已处理）", reported["notes"])
+        self.assertIn(note, reported["notes"])
+        self.assertEqual(reported["task_id"], task["task_id"])
+        self.assertEqual(reported["description"], "原始说明")
+
+    def test_rework_and_status_filter(self) -> None:
+        task = self._claimed_then_reviewed()
+        updated = self.app.tasks.rework(task["task_id"], "接口层返工", task["revision"])
+        self.assertEqual(updated["status"], "需返工")
+        listing = self.app.tasks.list(status="需返工")
+        self.assertEqual([t["task_id"] for t in listing], [task["task_id"]])
+
+    def test_rework_note_follows_new_round(self) -> None:
+        task = self._claimed_then_reviewed()
+        self.app.tasks.rework(task["task_id"], "第一轮问题", task["revision"])
+        claimed, _ = self.app.tasks.claim(task["task_id"], task["revision"] + 1, "claim-round-2")
+        reported, _ = self.app.tasks.report(claimed["task_id"], "report-round-2", claimed["revision"],
+                                            "第二轮完成", self.report)
+        self.assertIsNone(reported["rework_note"])
+        second = self.app.tasks.rework(reported["task_id"], "第二轮新问题", reported["revision"])
+        self.assertEqual(second["rework_note"], "第二轮新问题")
+        self.assertIn("第一轮问题", second["notes"])
+
+
+class ReworkEditTests(BaseCase):
+    """HUB-0021 补充：用户可手动编辑当前返工要求。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.app = self.fx.app()
+
+    def _reworked(self):
+        task = self.app.tasks.create(project_id="beta", title="返工编辑")
+        self.app.tasks.update(task["task_id"], {"status": "待审查"}, expected_revision=0)
+        return self.app.tasks.rework(task["task_id"], "原返工要求", 1)
+
+    def test_edit_rework_note_requires_rework_state(self) -> None:
+        task = self.app.tasks.create(project_id="beta", title="普通任务")
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.update(task["task_id"], {"rework_note": "x"}, expected_revision=0)
+        self.assertEqual(ctx.exception.code, "invalid_state")
+
+    def test_edit_rework_note_updates_text_and_bumps_revision(self) -> None:
+        task = self._reworked()
+        updated = self.app.tasks.update(
+            task["task_id"], {"rework_note": "  改成新的验收点  "}, expected_revision=task["revision"]
+        )
+        self.assertEqual(updated["rework_note"], "改成新的验收点")
+        self.assertEqual(updated["status"], "需返工")
+        self.assertEqual(updated["revision"], task["revision"] + 1)
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.update(task["task_id"], {"rework_note": "x"}, expected_revision=task["revision"])
+        self.assertEqual(ctx.exception.code, "version_conflict")
+
+    def test_edit_rework_note_rejects_blank(self) -> None:
+        task = self._reworked()
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.update(task["task_id"], {"rework_note": "   "}, expected_revision=task["revision"])
+        self.assertEqual(ctx.exception.code, "missing_rework_note")
 
 
 class WebUiTests(unittest.TestCase):

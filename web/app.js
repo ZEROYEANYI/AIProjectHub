@@ -1,6 +1,6 @@
 /* ProjectHub 前端：原生 JS，无构建步骤。所有数据通过 JSON API 实时读取。 */
 
-const STATUSES = ["待规划", "待执行", "进行中", "待审查", "待体验", "阻塞", "已完成", "已取消", "待核实"];
+const STATUSES = ["待规划", "待执行", "进行中", "待审查", "需返工", "待体验", "阻塞", "已完成", "已取消", "待核实"];
 const EDIT_STATUSES = ["待规划", "待执行", "进行中", "待审查", "待体验", "阻塞", "已完成", "已取消"];
 
 // 导入的「待核实」不在可编辑列表里，但必须如实显示当前值，不能被下拉框吞成「待规划」。
@@ -908,7 +908,7 @@ function taskRow(task) {
     <tr data-task-row="${taskId}">
       <td class="tid">${taskId}</td>
       <td class="tproject">${escapeHtml(name)}</td>
-      <td class="ttitle" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}${state.latestByProject[task.project_id] === task.task_id ? ' <span class="badge latest">最新</span>' : ""}</td>
+      <td class="ttitle" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}${state.latestByProject[task.project_id] === task.task_id ? ' <span class="badge latest">最新</span>' : ""}${task.rework_note ? ` <button class="btn btn-xs btn-ghost rework-chip" data-open-task="${taskId}" title="打开返工内容">返工：${escapeHtml(task.rework_note.slice(0, 24))}</button>` : ""}</td>
       <td>
         <select class="status status-select s-${escapeHtml(task.status)}" data-status-task="${taskId}" title="修改状态" aria-label="修改 ${taskId} 状态">${options}</select>
       </td>
@@ -1154,6 +1154,18 @@ function renderDetail(data) {
       <div class="muted" style="margin-bottom:5px">任务描述</div>
       <div class="detail-desc">${escapeHtml(t.description || "（空）")}</div>
     </div>
+    ${t.rework_note ? `<div class="rework-box" id="detail-rework">
+      <div class="rework-head">当前返工要求 <span class="badge bad">需返工</span>
+        <button class="btn btn-xs btn-ghost" id="rework-edit-btn" type="button">编辑</button></div>
+      <div class="detail-desc" id="rework-view">${escapeHtml(t.rework_note)}</div>
+      <form id="rework-edit-form" class="rework-form" hidden>
+        <textarea id="rework-edit-note" rows="4" aria-label="返工要求">${escapeHtml(t.rework_note)}</textarea>
+        <div class="dialog-actions" style="justify-content:flex-start">
+          <button class="btn btn-sm" type="submit">保存</button>
+          <button class="btn btn-sm btn-ghost" type="button" id="rework-edit-cancel">取消</button>
+        </div>
+      </form>
+    </div>` : ""}
     ${t.notes ? `<div><div class="muted" style="margin-bottom:5px">备注</div><div class="detail-desc">${escapeHtml(t.notes)}</div></div>` : ""}
     <section class="collab-card">
       <div class="collab-head"><h3>修改范围</h3><span class="muted">只阻止其他任务同时改同一处；不会自动合并</span></div>
@@ -1192,8 +1204,17 @@ function renderDetail(data) {
       ${t.source_handoff ? `<span class="muted">已关联交接请求；如需重建请在「交接记录」页手动处理。</span>` : ""}
       <button class="btn btn-sm" id="detail-backup" data-task="${escapeHtml(t.task_id)}">备份任务</button>
       <button class="btn btn-sm" id="detail-archive" data-task="${escapeHtml(t.task_id)}">${t.archived_at ? "从归档恢复" : "归档任务"}</button>
+      ${t.status === "待审查" ? `<button class="btn btn-sm" id="detail-rework-btn" data-task="${escapeHtml(t.task_id)}">退回返工</button>` : ""}
       <button class="btn btn-sm btn-danger" id="detail-delete" data-task="${escapeHtml(t.task_id)}">删除任务</button>
-    </div>`;
+    </div>
+    <form id="rework-form" class="rework-form" hidden>
+      <label>返工内容（问题、期望改法、复验点；必填）</label>
+      <textarea id="rework-note" rows="4" placeholder="例如：导出按钮点击后没有反馈；期望改成先校验再提交；复验点：导出成功提示与文件生成。"></textarea>
+      <div class="dialog-actions" style="justify-content:flex-start">
+        <button class="btn btn-sm" type="submit">确认退回返工</button>
+        <button class="btn btn-sm btn-ghost" type="button" id="rework-cancel">取消</button>
+      </div>
+    </form>`;
 
   document.getElementById("detail-edit").addEventListener("click", () => {
     const dialog = document.getElementById("detail-dialog");
@@ -1218,6 +1239,74 @@ function renderDetail(data) {
     }
   });
 
+  const reworkBtn = document.getElementById("detail-rework-btn");
+  if (reworkBtn) {
+    reworkBtn.addEventListener("click", () => {
+      document.getElementById("rework-form").hidden = false;
+      document.getElementById("rework-note").focus();
+    });
+  }
+  const reworkCancel = document.getElementById("rework-cancel");
+  if (reworkCancel) {
+    reworkCancel.addEventListener("click", () => {
+      document.getElementById("rework-form").hidden = true;
+    });
+  }
+  const reworkEditBtn = document.getElementById("rework-edit-btn");
+  if (reworkEditBtn) {
+    reworkEditBtn.addEventListener("click", () => {
+      document.getElementById("rework-edit-form").hidden = false;
+      document.getElementById("rework-edit-note").focus();
+    });
+  }
+  const reworkEditCancel = document.getElementById("rework-edit-cancel");
+  if (reworkEditCancel) {
+    reworkEditCancel.addEventListener("click", () => {
+      document.getElementById("rework-edit-form").hidden = true;
+    });
+  }
+  const reworkEditForm = document.getElementById("rework-edit-form");
+  if (reworkEditForm) {
+    reworkEditForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const note = document.getElementById("rework-edit-note").value.trim();
+      if (!note) { showError("返工要求不能为空"); return; }
+      try {
+        await api(`/api/tasks/${encodeURIComponent(t.task_id)}`, {
+          method: "PATCH",
+          body: { rework_note: note, expected_revision: t.revision },
+        });
+        toast("返工要求已更新");
+        await openTaskDetail(t.task_id);
+        await loadTasks();
+      } catch (err) {
+        showError(`保存返工要求失败：${err.message}`);
+      }
+    });
+  }
+  const reworkForm = document.getElementById("rework-form");
+  if (reworkForm) {
+    reworkForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const note = document.getElementById("rework-note").value.trim();
+      if (!note) { showError("返工内容不能为空"); return; }
+      const btn = event.submitter;
+      if (btn) btn.disabled = true;
+      try {
+        await api(`/api/tasks/${encodeURIComponent(t.task_id)}/rework`, {
+          method: "POST",
+          body: { note, expected_revision: t.revision },
+        });
+        toast(`${t.task_id} 已退回返工`);
+        document.getElementById("detail-dialog").close();
+        await loadTasks();
+        if (state.overview) loadOverview();
+      } catch (err) {
+        showError(`退回返工失败：${err.message}`);
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
   document.getElementById("detail-archive").addEventListener("click", async (event) => {
     if (!(await applyArchiveChange(t, !t.archived_at, event.currentTarget))) return;
     document.getElementById("detail-dialog").close();

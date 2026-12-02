@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     archived_at         TEXT,
     review_tier         TEXT,
     scope_policy        TEXT NOT NULL DEFAULT 'legacy',
+    rework_note         TEXT,
     deleted_by          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
@@ -182,7 +183,7 @@ CREATE TABLE IF NOT EXISTS project_verification_config (
 );
 """
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def handoff_identity(kind: str, request_path: str) -> str:
@@ -250,6 +251,8 @@ class Database:
             conn.execute("ALTER TABLE tasks ADD COLUMN scope_policy TEXT NOT NULL DEFAULT 'legacy'")
         if "deleted_by" not in task_cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN deleted_by TEXT")
+        if "rework_note" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN rework_note TEXT")
         comment_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_comments)")}
         if "updated_at" not in comment_cols:
             conn.execute("ALTER TABLE task_comments ADD COLUMN updated_at TEXT")

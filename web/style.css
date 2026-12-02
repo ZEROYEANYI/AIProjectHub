@@ -726,3 +726,10 @@ html[data-theme="light"] .table select.status-select.status {
   border:1px solid var(--line); background:var(--panel-2); color:var(--text); font:inherit; resize:vertical; }
 .comment-actions { display:flex; gap:8px; margin-top:6px; }
 .btn.btn-xs { padding:2px 7px; font-size:11.5px; margin-left:auto; }
+
+.rework-box { border: 1px solid rgba(240, 112, 122, 0.45); background: rgba(240, 112, 122, 0.08); border-radius: 10px; padding: 10px 12px; }
+.rework-head { color: #ffc9cd; font-size: 12.5px; font-weight: 600; margin-bottom: 6px; display: flex; gap: 8px; align-items: center; }
+.rework-chip { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ffb3b9; }
+.rework-form { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.rework-form label { font-size: 12.5px; color: var(--dim); }
+.rework-form textarea { width: 100%; resize: vertical; }

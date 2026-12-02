@@ -16,12 +16,12 @@ from typing import Any
 
 from database import Database, now_text
 
-STATUSES = ["待规划", "待执行", "进行中", "待审查", "待体验", "阻塞", "已完成", "已取消", "待核实"]
+STATUSES = ["待规划", "待执行", "进行中", "待审查", "需返工", "待体验", "阻塞", "已完成", "已取消", "待核实"]
 PRIORITIES = ["高", "中", "低"]
 AGENTS = ["DSH", "Codex", "人工", "未指派"]
 ACTIVE_STATUSES = {"进行中", "待审查", "待体验"}
 DONE_STATUS = "已完成"
-CLAIMABLE_STATUSES = {"待规划", "待执行", "阻塞"}
+CLAIMABLE_STATUSES = {"待规划", "待执行", "需返工", "阻塞"}
 REPORT_STATUSES = {"待审查", "阻塞"}
 REPORT_CLOSED_STATUSES = {"已完成", "已取消"}
 REVIEW_TIERS = {"lightweight", "standard"}
@@ -29,7 +29,7 @@ REVIEW_TIERS = {"lightweight", "standard"}
 EDITABLE_FIELDS = {
     "title", "description", "priority", "status", "assigned_agent",
     "notes", "report_path", "source_handoff", "status_source", "handoff_id",
-    "review_tier", "scope_policy",
+    "review_tier", "scope_policy", "rework_note",
 }
 
 
@@ -306,11 +306,21 @@ class TaskManager:
             elif key == "priority":
                 self._check_choice("priority", value, PRIORITIES)
             elif key == "status":
+                if value == "需返工":
+                    raise TaskError("invalid_state", "「需返工」只能通过退回返工操作进入，必须同时填写返工内容")
                 self._check_choice("status", value, STATUSES)
             elif key == "assigned_agent":
                 self._check_choice("assigned_agent", value, AGENTS)
             elif key == "status_source":
                 self._check_choice("status_source", value, ["auto", "manual"])
+            elif key == "rework_note":
+                if task["status"] != "需返工":
+                    raise TaskError("invalid_state", "只有「需返工」任务可以编辑返工要求")
+                value = (value or "").strip()
+                if not value:
+                    raise TaskError("missing_rework_note", "返工要求不能为空")
+                if len(value) > 4000:
+                    raise TaskError("invalid_rework_note", "返工要求不能超过 4000 字符")
             elif key in ("report_path", "source_handoff"):
                 value = (value or "").strip() or None
             updates[key] = value
@@ -330,6 +340,8 @@ class TaskManager:
                 row = self._row(conn, task_id)
                 if row is None:
                     raise TaskError("not_found", f"任务不存在：{task_id}")
+                if "rework_note" in updates and row["status"] != "需返工":
+                    raise TaskError("invalid_state", "只有「需返工」任务可以编辑返工要求")
                 current = int(row["revision"])
                 if expected is not None and current != expected:
                     raise TaskError(
@@ -450,6 +462,12 @@ class TaskManager:
                 if row is None:
                     raise TaskError("not_found", f"任务不存在：{task_id}")
                 current = int(row["revision"])
+                if row["status"] == "需返工" and row["claim_operation_id"] == operation_id:
+                    raise TaskError(
+                        "operation_reused",
+                        "本轮返工必须使用新的 operation_id，不能复用上一轮的领取标识",
+                        {"task": dict(row), "previous_operation_id": operation_id},
+                    )
                 if (
                     row["status"] == "进行中"
                     and row["assigned_agent"] == agent
@@ -532,6 +550,57 @@ class TaskManager:
                 conn.rollback()
                 raise
         return self.get(task_id), False
+
+    def rework(
+        self,
+        task_id: str,
+        note: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """把「待审查」退回「需返工」，原子保存返工内容；执行者不变。"""
+        note = (note or "").strip()
+        if not note:
+            raise TaskError("missing_rework_note", "退回返工必须填写返工内容")
+        if len(note) > 4000:
+            raise TaskError("invalid_rework_note", "返工内容不能超过 4000 字符")
+        if expected_revision is None:
+            raise TaskError("missing_revision", "退回返工必须提供 expected_revision")
+        expected = int(expected_revision)
+        with self.db.connect() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._row(conn, task_id)
+                if row is None:
+                    raise TaskError("not_found", f"任务不存在：{task_id}")
+                current = int(row["revision"])
+                if current != expected:
+                    raise TaskError(
+                        "version_conflict",
+                        "任务已被其他客户端更新，请重新读取后再试",
+                        {"expected_revision": expected, "current_revision": current, "task": dict(row)},
+                    )
+                if row["status"] != "待审查":
+                    raise TaskError(
+                        "invalid_state",
+                        f"只有「待审查」的任务可以退回返工，当前是「{row['status']}」",
+                        {"task": dict(row)},
+                    )
+                cursor = conn.execute(
+                    "UPDATE tasks SET status = '需返工', status_source = 'manual', rework_note = ?, "
+                    "updated_at = ?, revision = revision + 1 WHERE task_id = ? AND revision = ?",
+                    (note, now_text(), task_id, current),
+                )
+                if cursor.rowcount != 1:
+                    raise TaskError(
+                        "version_conflict",
+                        "任务已被其他客户端更新，请重新读取后再试",
+                        {"expected_revision": expected, "current_revision": current},
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return self.get(task_id)  # type: ignore[return-value]
 
     def report(
         self,
@@ -663,6 +732,9 @@ class TaskManager:
                         f"任务状态为「{row['status']}」，不能回交",
                         {"task": dict(row)},
                     )
+                rework_history = ""
+                if row["rework_note"]:
+                    rework_history = f"[{now_text()}] 返工内容（本轮已处理）：{row['rework_note']}"
                 block = [f"[{now_text()}] DSH 回交 operation_id={operation_id} 状态={status}", f"摘要：{summary}"]
                 if evidence:
                     block.append("证据：" + "；".join(evidence))
@@ -671,11 +743,13 @@ class TaskManager:
                 if checks:
                     block.append("自验结果：" + "；".join(checks))
                 existing = (row["notes"] or "").rstrip()
+                if rework_history:
+                    existing = existing + "\n\n" + rework_history if existing else rework_history
                 notes = existing + "\n\n" + "\n".join(block) if existing else "\n".join(block)
                 digest = self._file_digest(report_path)
                 cursor = conn.execute(
                     "UPDATE tasks SET report_path = ?, notes = ?, status = ?, status_source = 'manual', "
-                    "report_operation_id = ?, report_summary = ?, report_digest = ?, "
+                    "report_operation_id = ?, report_summary = ?, report_digest = ?, rework_note = NULL, "
                     "updated_at = ?, revision = revision + 1 "
                     "WHERE task_id = ? AND revision = ?",
                     (report_path, notes, status, operation_id, summary, digest,
