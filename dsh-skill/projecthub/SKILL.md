@@ -1,14 +1,14 @@
 ---
 name: projecthub
-description: 在本机 ProjectHub 看板上按会话目录找到对应项目，查看任务、预览范围与验收标准，经用户明确授权后条件领取，并在完成后写报告、回交到「待审查」。当用户提到任务编号（如 AL-0001）、问 Hub 上有什么任务、让你处理/领取某个任务、或要汇报完成情况时使用；只做会话内的按需操作，不后台轮询、不自动接单。
+description: 在本机 ProjectHub 看板上按会话目录找到对应项目，查看任务、预览范围与验收标准，对已明确交办的任务核对范围后直接认领，并在完成后写报告、回交到「待审查」。当用户提到任务编号（如 AL-0001）、问 Hub 上有什么任务、让你处理/领取某个任务、或要汇报完成情况时使用；只做会话内的按需操作，不后台轮询、不自动接单。
 whenToUse: 用户提到 ProjectHub、Hub 任务、任务编号，或要求查看/领取/回交任务时。
 ---
 
 # ProjectHub 会话内协作
 
-ProjectHub 是只监听回环地址的本机看板。本 Skill 说明**怎么用**：发现 Hub → 用工作目录匹配项目 → 预览 → 授权后领取 → 协作 → 回交。具体审查档位、安全策略与项目规则由 Hub 当前生效的设置和用户要求决定，不在本文硬编码。
+ProjectHub 是只监听回环地址的本机看板。本 Skill 说明**怎么用**：发现 Hub → 用工作目录匹配项目 → 预览 → 条件认领 → 协作 → 回交。具体审查档位、安全策略与项目规则由 Hub 当前生效的设置和用户要求决定，不在本文硬编码。
 
-**已有任务授权覆盖的领取、执行和回交，不必重复征求同一份同意。范围变更，或 Hub 当前规则要求新授权时，再展示对应预览并请用户确认。**
+**用户明确交办执行某个任务后，核对项目、任务、执行者和范围，符合即直接认领并开工，不另弹确认。仅让你查看、分析或预览时，不认领。超出交办范围或 Hub 明确要求额外审批时再确认。**
 
 ## 1. 发现与定位
 
@@ -31,23 +31,18 @@ python scripts/projecthub_client.py show AL-0001
 python scripts/projecthub_client.py preview AL-0001 --cwd <会话工作目录>
 ```
 
-`preview` 展示编号、项目、匹配目录、目标、范围、验收、revision 与报告落点，**不写任何状态**。把预览转述给用户。
+`preview` 展示编号、项目、匹配目录、目标、范围、验收、revision 与报告落点，**不写任何状态**。用户只要求查看时，返回预览；已交办时，核对无冲突即可继续，不把预览变成确认弹窗。
 
-## 3. 授权与领取
+## 3. 认领
 
-用户对预览明确同意后，按 Hub 当前策略走授权/领取：
+已明确交办且预览核对无误时，直接执行：
 
 ```bash
-python scripts/projecthub_client.py approve AL-0001 --cwd <会话工作目录> \
-  --workspace <会话工作目录> --git-root <Git 顶层目录> \
-  --summary "要做的事与边界" --changed-file src/a.py \
-  --check "准备执行的检查" --yes
-
 python scripts/projecthub_client.py claim AL-0001 --cwd <会话工作目录> \
-  --operation-id al-0001-claim-<唯一后缀> --approval apr-xxxxxxxxxxxx --yes
+  --operation-id al-0001-claim-<唯一后缀> --yes
 ```
 
-- 是否需要 `approve`、审查档位、是否要求修改范围、是否允许无项目任务，都以 Hub 当前设置和任务/项目覆盖为准；不要自行假定统一档位，也不要额外自设审批。
+- `--yes` 只是提交认领的开关，不是独立审批；普通认领不先调用 `approve`，也不传 `--approval`。仅在 Hub 生效策略明确要求授权记录时，按该策略办理，不跳过检查。
 - `--operation-id` 必填且唯一；同一次领取重试原样复用，不要与另一个客户端共用。
 - 客户端先复读 revision 再条件领取。`version_conflict`/`already_claimed`/`not_assignable`/`invalid_state`/`scope_required`/`scope_conflict` 时停下说明，不循环重试、不接管别人的任务。
 - 若任务要求修改范围，先声明并检查冲突：

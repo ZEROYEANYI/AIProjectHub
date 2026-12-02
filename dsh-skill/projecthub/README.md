@@ -1,6 +1,6 @@
 # projecthub skill
 
-把 `projecthub` 安装到 DSH 的用户级 skill 目录，让任意会话都能在**用户明确授权**后查看、领取、回交本机 ProjectHub 上的任务。
+把 `projecthub` 安装到 DSH 的用户级 skill 目录，让会话按需查看本机 ProjectHub 任务，并在用户明确交办后直接认领、执行和回交；认领不另问一次。仅查看时不认领。
 
 ## 要求
 
@@ -51,7 +51,7 @@ python scripts\projecthub_client.py report AL-0001 --cwd E:\work\repo --yes `
   --operation-id al-0001-20261130-1 --summary "..." --check "..." --evidence ...
 ```
 
-`claim` 必须显式传唯一的 `--operation-id`（建议“任务号-时间-随机后缀”），同一次领取重试时原样复用；省略会直接报错，不再自动生成。`claim` 与 `report` 没有 `--yes` 时只打印预览/待办并退出，不写 Hub；`report` 的预览不会创建目录或报告文件。
+`claim` 必须显式传唯一的 `--operation-id`（建议“任务号-时间-随机后缀”），同一次领取重试时原样复用；省略会直接报错，不再自动生成。`claim` 与 `report` 没有 `--yes` 时只打印预览/待办并退出，不写 Hub。`--yes` 是提交开关；已交办且核对无冲突时直接用，不需要单独申请审批记录。`report` 的预览不会创建目录或报告文件。
 
 ## 端点发现
 
@@ -70,7 +70,7 @@ python scripts\projecthub_client.py report AL-0001 --cwd E:\work\repo --yes `
 | --- | --- |
 | 0 | 成功 |
 | 1 | 一般错误（参数、报告/证据路径不存在等） |
-| 2 | 需要用户授权（`--yes`） |
+| 2 | 仅预览，未提交（缺少 `--yes`） |
 | 3 | 冲突：版本不符、已被领取、跨项目、项目歧义、多实例等 |
 | 4 | 网络：连不上、超时、重定向、非回环 |
 | 5 | 版本不兼容（Hub 低于 1.4.0） |

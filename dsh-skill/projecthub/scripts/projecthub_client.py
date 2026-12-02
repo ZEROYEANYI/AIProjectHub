@@ -549,7 +549,7 @@ def claim_task(
         raise ClientError(
             "needs_authorization",
             preview + "\n" + action + "\n尚未领取。",
-            "领取属于写操作，需要用户在看到上面的预览后明确同意；确认后加 --yes 重跑；重试请复用同一个 --operation-id",
+            "已明确交办且核对范围无冲突时，加 --yes 提交认领，无须再次确认；只查看时保持只读；重试请复用同一个 --operation-id",
         )
     payload = http_json(
         api_url(endpoint, f"/api/tasks/{urllib.parse.quote(str(task.get('task_id')))}/claim"),
@@ -1025,7 +1025,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim.add_argument("task_id")
     claim.add_argument("--cwd", default=None)
     claim.add_argument("--project", dest="project_id")
-    claim.add_argument("--yes", action="store_true", help="用户已明确授权领取")
+    claim.add_argument("--yes", action="store_true", help="提交已交办任务的认领；省略时仅预览")
     claim.add_argument(
         "--operation-id",
         default="",
