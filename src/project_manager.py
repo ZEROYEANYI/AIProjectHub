@@ -25,6 +25,10 @@ DEFAULT_AGENTS = [
     {"id": "人工", "name": "人工", "builtin": True, "enabled": True, "mode": "manual", "note": "人工执行"},
     {"id": "未指派", "name": "未指派", "builtin": True, "enabled": True, "mode": "unassigned", "note": "尚未指定执行者"},
     {"id": "MiniMax", "name": "MiniMax", "builtin": True, "enabled": True, "mode": "manual", "note": "可用于 MiniMax M4；Hub 不自动调用，需人工交接"},
+    {"id": "Claude", "name": "Claude", "builtin": True, "enabled": True, "mode": "manual", "note": "Claude / Claude Code；外部执行端，Hub 不自动调用，需人工交接"},
+    {"id": "Gemini", "name": "Gemini", "builtin": True, "enabled": True, "mode": "manual", "note": "Gemini / Gemini CLI；外部执行端，Hub 不自动调用，需人工交接"},
+    {"id": "Grok", "name": "Grok", "builtin": True, "enabled": True, "mode": "manual", "note": "Grok；外部执行端，Hub 不自动调用，需人工交接"},
+    {"id": "Copilot", "name": "Copilot", "builtin": True, "enabled": True, "mode": "manual", "note": "GitHub Copilot；外部执行端，Hub 不自动调用，需人工交接"},
 ]
 
 

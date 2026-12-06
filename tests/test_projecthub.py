@@ -1118,17 +1118,21 @@ class TaskPolicyTests(BaseCase):
 
 
 class AgentRegistryTests(BaseCase):
-    """H. 执行 Agent 注册表：内置 MiniMax、自定义、停用与历史兼容。"""
+    """H. 执行 Agent 注册表：内置常见 Agent、自定义、停用与历史兼容。"""
 
-    def test_builtin_registry_includes_minimax_as_manual(self) -> None:
+    def test_builtin_registry_includes_common_agents_as_manual(self) -> None:
         app = self.fx.app()
         agents = {a["id"]: a for a in app.pm.agent_list()}
-        for agent_id in ("DSH", "Codex", "人工", "未指派", "MiniMax"):
+        for agent_id in ("DSH", "Codex", "人工", "未指派", "MiniMax", "Claude", "Gemini", "Grok", "Copilot"):
             self.assertIn(agent_id, agents)
-        self.assertEqual(agents["MiniMax"]["name"], "MiniMax")
-        self.assertEqual(agents["MiniMax"]["mode"], "manual")
-        self.assertTrue(agents["MiniMax"]["builtin"])
-        self.assertTrue(agents["MiniMax"]["enabled"])
+        for agent_id in ("MiniMax", "Claude", "Gemini", "Grok", "Copilot"):
+            self.assertEqual(agents[agent_id]["name"], agent_id)
+            self.assertEqual(agents[agent_id]["mode"], "manual")
+            self.assertTrue(agents[agent_id]["builtin"])
+            self.assertTrue(agents[agent_id]["enabled"])
+            self.assertIn("人工交接", agents[agent_id]["note"])
+            normalized = app.tasks.validate_new("内置 Agent 建单校验", assigned_agent=agent_id)
+            self.assertEqual(normalized["assigned_agent"], agent_id)
 
     def test_custom_agent_create_rename_disable_and_validation(self) -> None:
         app = self.fx.app()
