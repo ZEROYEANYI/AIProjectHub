@@ -733,3 +733,21 @@ html[data-theme="light"] .table select.status-select.status {
 .rework-form { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
 .rework-form label { font-size: 12.5px; color: var(--dim); }
 .rework-form textarea { width: 100%; resize: vertical; }
+
+/* ---------- 执行 Agent 名单 ---------- */
+.agent-settings { grid-column: 1 / -1; }
+.agent-list { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 14px; }
+.agent-row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 11px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--bg-soft); }
+.agent-main { min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.agent-main code { font: 11.5px var(--mono); color: var(--faint); }
+.agent-main .hint { flex-basis: 100%; margin: 0; }
+.agent-actions { display: flex; gap: 6px; flex: none; }
+.agent-form { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.4fr) auto; gap: 8px; }
+.agent-form input { min-width: 0; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text); font: inherit; }
+.badge.agent-manual { color: var(--warn); border-color: rgba(240, 180, 41, .35); background: rgba(240, 180, 41, .08); }
+@media (max-width: 640px) {
+  .agent-form { grid-template-columns: 1fr; }
+  .agent-row { align-items: flex-start; flex-direction: column; }
+}

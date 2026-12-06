@@ -278,6 +278,15 @@ Copy-Item config\projects.example.json config\projects.json
 - 标准审查档不仅要求授权时列出检查命令，还要求回交时提交实际执行结果；只有计划没有结果会被拒绝（`review_requires_results`）。
 - 测试复用快照不再跳过大于 2MB 的输入文件；无法完整确认时快照标记不完整，结果一律「需重跑」。
 
+### 4.7 执行 Agent 注册表
+
+执行者不再只认四个内置值，设置页可以维护一个可用的 Agent 名单。
+
+- 内置 `DSH`、`Codex`、`人工`、`未指派`，以及 `MiniMax`。MiniMax 标记为 `mode=manual`：可按人工交接执行，Hub 不会自动调用模型；缺少原生执行连接时显示「人工交接」，这只表示分工，不授予领取或回交权限。
+- 设置页「执行 Agent」可新增自定义 Agent（显示名 1–40 字符，可选用途说明）、改名、停用/启用；内置项不可改名或停用。自定义项的稳定 ID 形如 `agent-xxxxxxxx`，配置里保存，改名不会断历史任务。
+- 任务列表、详情、筛选和新建/编辑下拉都会显示注册表名称；停用项不再用于新建或改派，但历史任务仍可读、可筛选，仍可保存其他字段（负责人保持不变）。
+- 配置在 `config/projects.json` 的 `agents` 数组；缺省时自动使用内置名单。`GET/POST /api/agents`、`PATCH /api/agents/{id}` 提供同样的能力，写接口需要 `X-ProjectHub: 1`。
+
 ## 5. AI-HANDOFF 适配方式
 
 ProjectHub 不新建一套交接系统，只做适配。
@@ -386,8 +395,11 @@ POST   /api/tasks/{id}/report   # 幂等回交；同 ID 不同摘要/已改报�
 POST   /api/tasks/{id}/handoff
 POST   /api/handoffs/sync
 POST   /api/handoffs/{handoff_id}/import
-GET    /api/settings            # 读取 task_policy
+GET /api/settings            # 读取 task_policy 与执行 Agent 名单
 PATCH  /api/settings            # 修改 task_policy（需要 X-ProjectHub: 1）
+GET    /api/agents              # 执行 Agent 注册表
+POST   /api/agents              # 新增自定义 Agent
+PATCH  /api/agents/{id}         # 改名或启停自定义 Agent
 GET    /api/tasks/{id}/scopes
 POST   /api/tasks/{id}/scopes/check|register|release
 GET    /api/tasks/{id}/comments

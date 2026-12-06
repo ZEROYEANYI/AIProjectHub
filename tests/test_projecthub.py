@@ -1117,6 +1117,122 @@ class TaskPolicyTests(BaseCase):
         self.assertIsNone(app.pm.get("dup"))
 
 
+class AgentRegistryTests(BaseCase):
+    """H. 执行 Agent 注册表：内置 MiniMax、自定义、停用与历史兼容。"""
+
+    def test_builtin_registry_includes_minimax_as_manual(self) -> None:
+        app = self.fx.app()
+        agents = {a["id"]: a for a in app.pm.agent_list()}
+        for agent_id in ("DSH", "Codex", "人工", "未指派", "MiniMax"):
+            self.assertIn(agent_id, agents)
+        self.assertEqual(agents["MiniMax"]["name"], "MiniMax")
+        self.assertEqual(agents["MiniMax"]["mode"], "manual")
+        self.assertTrue(agents["MiniMax"]["builtin"])
+        self.assertTrue(agents["MiniMax"]["enabled"])
+
+    def test_custom_agent_create_rename_disable_and_validation(self) -> None:
+        app = self.fx.app()
+        agent = app.pm.add_agent("像素画师", "只接美术任务")
+        self.assertTrue(agent["id"].startswith("agent-"))
+        self.assertEqual(agent["name"], "像素画师")
+        self.assertEqual(agent["mode"], "manual")
+        self.assertTrue(agent["enabled"])
+        self.assertIn(agent["id"], app.pm.enabled_agent_ids())
+
+        with self.assertRaises(ConfigError):
+            app.pm.add_agent("像素画师")
+        with self.assertRaises(ConfigError):
+            app.pm.add_agent("   ")
+        with self.assertRaises(ConfigError):
+            app.pm.add_agent("x" * 41)
+        with self.assertRaises(ConfigError):
+            app.pm.update_agent("MiniMax", name="改名")
+        with self.assertRaises(ConfigError):
+            app.pm.update_agent(agent["id"], enabled="false")  # type: ignore[arg-type]
+
+        renamed = app.pm.update_agent(agent["id"], name="Pixel Artist")
+        self.assertEqual(renamed["name"], "Pixel Artist")
+        disabled = app.pm.update_agent(agent["id"], enabled=False)
+        self.assertFalse(disabled["enabled"])
+        self.assertNotIn(agent["id"], app.pm.enabled_agent_ids())
+        reopened = self.fx.app()
+        self.assertEqual(reopened.pm.get_agent(agent["id"])["name"], "Pixel Artist")
+        self.assertFalse(reopened.pm.get_agent(agent["id"])["enabled"])
+
+    def test_http_custom_agent_create_assign_filter_and_disable_history(self) -> None:
+        httpd = make_server("127.0.0.1", 0, self.fx.root)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            status, body = self.json_call("/api/agents")
+            self.assertEqual(status, 200)
+            self.assertIn("MiniMax", [a["id"] for a in body["agents"]])
+
+            status, body = self.json_call(
+                "/api/agents", "POST", {"name": "Pixel", "note": "前端与美术"},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 201, body)
+            agent_id = body["agent"]["id"]
+
+            status, body = self.json_call(
+                "/api/tasks", "POST",
+                {"project_id": "alpha", "title": "MiniMax 可接的前端任务", "assigned_agent": agent_id},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 201, body)
+            task_id = body["task"]["task_id"]
+            self.assertEqual(body["task"]["assigned_agent"], agent_id)
+
+            status, body = self.json_call("/api/tasks?agent=" + urllib.parse.quote(agent_id))
+            self.assertEqual(status, 200)
+            self.assertEqual([t["task_id"] for t in body["tasks"]], [task_id])
+
+            status, body = self.json_call(
+                f"/api/agents/{agent_id}", "PATCH", {"enabled": False},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 200, body)
+            self.assertFalse(body["agent"]["enabled"])
+
+            status, body = self.json_call(f"/api/tasks/{task_id}")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["task"]["assigned_agent"], agent_id)
+            status, body = self.json_call("/api/tasks?agent=" + urllib.parse.quote(agent_id))
+            self.assertEqual([t["task_id"] for t in body["tasks"]], [task_id])
+            status, body = self.json_call(
+                f"/api/tasks/{task_id}", "PATCH",
+                {"title": "停用后仍可改标题", "assigned_agent": agent_id, "expected_revision": 0},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 200, body)
+
+            status, body = self.json_call(
+                "/api/tasks", "POST",
+                {"project_id": "alpha", "title": "不应指派已停用项", "assigned_agent": agent_id},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body["error"]["code"], "invalid_value")
+            status, body = self.json_call(
+                f"/api/tasks/{task_id}", "PATCH",
+                {"assigned_agent": "MiniMax", "expected_revision": 1},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 200, body)
+
+            status, body = self.json_call(
+                "/api/agents/MiniMax", "PATCH", {"enabled": False},
+                {"X-ProjectHub": "1"},
+            )
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body["error"]["code"], "invalid_agent")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class HttpTests(BaseCase):
     """D/E. Web 面板、写接口、文件接口与安全边界。"""
 
@@ -2159,17 +2275,28 @@ class WebUiTests(unittest.TestCase):
             app = fh.read()
         with open(os.path.join(ROOT, "web", "style.css"), encoding="utf-8") as fh:
             css = fh.read()
-        for token in ("projecthub.theme", "dataset.theme", "theme-select", "help-dialog", "recent-count", "recent-project", "delete-completed-btn", "task-backups-btn", "backup-dialog", "view-settings", "security-mode", "require-scopes", "allow-desktop-notifications", 'aria-live="polite"', "github.com/ZEROYEANYI/AIProjectHub"):
+        for token in ("projecthub.theme", "dataset.theme", "theme-select", "help-dialog", "recent-count", "recent-project", "delete-completed-btn", "task-backups-btn", "backup-dialog", "view-settings", "security-mode", "require-scopes", "allow-desktop-notifications", 'aria-live="polite"', "github.com/ZEROYEANYI/AIProjectHub", "filter-agent", "agent-list", "agent-form"):
             self.assertIn(token, html)
         for token in ("任务已删除", 'deleted_by === "AI"', "删除来源未记录"):
             self.assertIn(token, app)
         self.assertIn('id="recent-count" type="number" min="1" max="99"', html)
-        for token in ("prefers-color-scheme", "applyTheme", "loadHealth", "renderRecent", "recentPool", "loadRecent", "deleteCompletedTasks", "clampRecentCount", "RECENT_MAX = 99", "saveSecurityMode", "openBackups", "restoreBackup"):
+        for token in ("prefers-color-scheme", "applyTheme", "loadHealth", "renderRecent", "recentPool", "loadRecent", "deleteCompletedTasks", "clampRecentCount", "RECENT_MAX = 99", "saveSecurityMode", "openBackups", "restoreBackup", "loadAgents", "renderAgentSettings", "agentBadge", "agentLabel", "人工交接"):
             self.assertIn(token, app)
         self.assertIn('class="status status-select s-', app)
-        for token in ('html[data-theme="light"]', "@media (max-width: 480px)", ":focus-visible", "@media (prefers-reduced-motion: reduce)"):
+        for token in ('html[data-theme="light"]', "@media (max-width: 480px)", ":focus-visible", "@media (prefers-reduced-motion: reduce)", ".agent-settings", ".badge.agent-manual"):
             self.assertIn(token, css)
         self.assertNotIn("E:\\", html)
+
+    def test_agent_registry_controls_are_wired(self) -> None:
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        for token in ('id="filter-agent"', 'id="form-agent"', 'id="edit-agent"', 'id="agent-name"', 'id="agent-list"'):
+            self.assertIn(token, html)
+        for token in ("/api/agents", "data-agent-toggle", "data-agent-edit", "agent.mode === \"manual\"",
+                      "includeDisabled: true", "fillAgentSelect"):
+            self.assertIn(token, app)
 
     def test_comment_editor_supports_user_drafts_and_edit(self) -> None:
         with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:

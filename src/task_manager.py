@@ -18,7 +18,7 @@ from database import Database, now_text
 
 STATUSES = ["待规划", "待执行", "进行中", "待审查", "需返工", "待体验", "阻塞", "已完成", "已取消", "待核实"]
 PRIORITIES = ["高", "中", "低"]
-AGENTS = ["DSH", "Codex", "人工", "未指派"]
+AGENTS = ["DSH", "Codex", "人工", "未指派", "MiniMax"]
 ACTIVE_STATUSES = {"进行中", "待审查", "待体验"}
 DONE_STATUS = "已完成"
 CLAIMABLE_STATUSES = {"待规划", "待执行", "需返工", "阻塞"}
@@ -45,6 +45,10 @@ class TaskManager:
     def __init__(self, db: Database, project_manager):
         self.db = db
         self.pm = project_manager
+
+    def _agent_ids(self) -> set[str]:
+        getter = getattr(self.pm, "enabled_agent_ids", None)
+        return (set(getter()) if getter else set(AGENTS)) | {"未指派"}
 
     # ---------- 查询 ----------
 
@@ -182,7 +186,7 @@ class TaskManager:
             raise TaskError("invalid_title", "任务名称不能超过 200 字符")
         self._check_choice("priority", priority, PRIORITIES)
         self._check_choice("status", status, STATUSES)
-        self._check_choice("assigned_agent", assigned_agent, AGENTS)
+        self._check_choice("assigned_agent", assigned_agent, sorted(self._agent_ids()))
         if status_source not in ("auto", "manual"):
             raise TaskError("invalid_status_source", "status_source 只能是 auto 或 manual")
         if scope_policy not in ("legacy", "required"):
@@ -310,7 +314,8 @@ class TaskManager:
                     raise TaskError("invalid_state", "「需返工」只能通过退回返工操作进入，必须同时填写返工内容")
                 self._check_choice("status", value, STATUSES)
             elif key == "assigned_agent":
-                self._check_choice("assigned_agent", value, AGENTS)
+                if value != task["assigned_agent"]:
+                    self._check_choice("assigned_agent", value, sorted(self._agent_ids()))
             elif key == "status_source":
                 self._check_choice("status_source", value, ["auto", "manual"])
             elif key == "rework_note":
@@ -454,7 +459,7 @@ class TaskManager:
         if not operation_id or len(operation_id) > 200:
             raise TaskError("invalid_operation", "operation_id 必须为 1–200 字符")
         expected = int(expected_revision)
-        self._check_choice("assigned_agent", agent, AGENTS)
+        self._check_choice("assigned_agent", agent, sorted(self._agent_ids()))
         with self.db.connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")

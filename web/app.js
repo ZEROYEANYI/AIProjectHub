@@ -14,6 +14,7 @@ const PROJECT_NAMES = {};
 
 const state = {
   projects: [],
+  agents: [],
   overview: null,
   tasks: [],
   handoffs: [],
@@ -298,6 +299,11 @@ async function loadSettings() {
     state.allowAiDelete = Boolean(policy.allow_ai_delete);
     state.requireScopes = Boolean(policy.require_scopes);
     state.allowDesktopNotifications = policy.allow_desktop_notifications !== false;
+    if (Array.isArray(data.settings?.agents)) {
+      state.agents = data.settings.agents;
+      renderAgentSettings();
+      populateAgentSelects();
+    }
     const requireScopes = document.getElementById("require-scopes");
     if (unregistered) { unregistered.checked = state.taskPolicy; unregistered.disabled = false; }
     if (aiDelete) { aiDelete.checked = state.allowAiDelete; aiDelete.disabled = false; }
@@ -626,6 +632,159 @@ function populateProjectSelects() {
   }
 }
 
+/* ---------- 执行 Agent ---------- */
+
+const FALLBACK_AGENTS = [
+  { id: "DSH", name: "DSH", builtin: true, enabled: true, mode: "native", note: "" },
+  { id: "Codex", name: "Codex", builtin: true, enabled: true, mode: "native", note: "" },
+  { id: "人工", name: "人工", builtin: true, enabled: true, mode: "manual", note: "" },
+  { id: "未指派", name: "未指派", builtin: true, enabled: true, mode: "unassigned", note: "" },
+  { id: "MiniMax", name: "MiniMax", builtin: true, enabled: true, mode: "manual", note: "可用于 MiniMax M4；需要人工交接" },
+];
+
+function agentsAll() {
+  return state.agents.length ? state.agents : FALLBACK_AGENTS;
+}
+
+function agentById(id) {
+  return agentsAll().find((a) => a.id === id) || null;
+}
+
+function agentLabel(id) {
+  return agentById(id)?.name || id || "未指派";
+}
+
+function agentIsManual(id) {
+  const agent = agentById(id);
+  return Boolean(agent && agent.mode === "manual" && !["人工", "未指派"].includes(agent.id));
+}
+
+function agentBadge(id) {
+  return agentIsManual(id)
+    ? ` <span class="badge agent-manual" title="没有原生执行连接，需要人工交接">人工交接</span>`
+    : "";
+}
+
+function agentOptionHtml(agent, current, disabledMark = false) {
+  const suffix = disabledMark || !agent.enabled ? "（已停用）" : "";
+  return `<option value="${escapeHtml(agent.id)}" ${agent.id === current ? "selected" : ""}>${escapeHtml(agent.name)}${suffix}</option>`;
+}
+
+function fillAgentSelect(selectId, options = {}) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return;
+  const current = options.current ?? sel.value;
+  const includeDisabled = Boolean(options.includeDisabled);
+  const list = agentsAll().filter((a) => includeDisabled || a.enabled);
+  sel.innerHTML = list.map((a) => agentOptionHtml(a, current, includeDisabled && !a.enabled)).join("");
+  if (current && !list.some((a) => a.id === current)) {
+    sel.insertAdjacentHTML("beforeend", `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)}（未登记）</option>`);
+  }
+  sel.value = current || list[0]?.id || "未指派";
+}
+
+function populateAgentSelects() {
+  fillAgentSelect("filter-agent", { includeDisabled: true, current: document.getElementById("filter-agent")?.value || "" });
+  fillAgentSelect("form-agent", { current: document.getElementById("form-agent")?.value || "未指派" });
+  const edit = document.getElementById("edit-agent");
+  if (edit) fillAgentSelect("edit-agent", { includeDisabled: true, current: edit.value || "未指派" });
+}
+
+function renderAgentSettings() {
+  const box = document.getElementById("agent-list");
+  if (!box) return;
+  const rows = agentsAll().map((a) => {
+    const stateBadge = a.enabled ? "" : ' <span class="badge bad">已停用</span>';
+    const kind = a.builtin ? "内置" : "自定义";
+    const actions = a.builtin ? "" : `
+      <span class="agent-actions">
+        <button class="btn btn-xs btn-ghost" type="button" data-agent-edit="${escapeHtml(a.id)}">改名</button>
+        <button class="btn btn-xs btn-ghost" type="button" data-agent-toggle="${escapeHtml(a.id)}">${a.enabled ? "停用" : "启用"}</button>
+      </span>`;
+    return `<div class="agent-row">
+      <div class="agent-main">
+        <strong>${escapeHtml(a.name)}</strong>${stateBadge}
+        <code>${escapeHtml(a.id)}</code> <span class="muted">${kind}</span>
+        ${a.note ? `<div class="hint">${escapeHtml(a.note)}</div>` : ""}
+      </div>${actions}
+    </div>`;
+  }).join("");
+  box.innerHTML = rows || '<div class="empty">还没有执行者</div>';
+}
+
+async function loadAgents(force = false) {
+  if (state.agents.length && !force) {
+    renderAgentSettings();
+    populateAgentSelects();
+    return true;
+  }
+  try {
+    const data = await api("/api/agents");
+    state.agents = Array.isArray(data.agents) ? data.agents : [];
+    renderAgentSettings();
+    populateAgentSelects();
+    return true;
+  } catch (err) {
+    state.agents = FALLBACK_AGENTS.slice();
+    renderAgentSettings();
+    populateAgentSelects();
+    showError(`执行者名单读取失败：${err.message}`);
+    return false;
+  }
+}
+
+async function createAgent(event) {
+  event.preventDefault();
+  const nameInput = document.getElementById("agent-name");
+  const noteInput = document.getElementById("agent-note");
+  const name = nameInput.value.trim();
+  if (!name) {
+    showError("执行者显示名不能为空。");
+    nameInput.focus();
+    return;
+  }
+  try {
+    await api("/api/agents", { method: "POST", body: { name, note: noteInput.value.trim() } });
+    nameInput.value = "";
+    noteInput.value = "";
+    toast(`已新增执行者「${name}」。`);
+    await loadAgents(true);
+    await loadTasks();
+  } catch (err) {
+    showError(`新增执行者失败：${err.message}`);
+  }
+}
+
+async function renameAgent(agentId) {
+  const agent = agentById(agentId);
+  if (!agent) return;
+  const name = window.prompt("新的执行者显示名（稳定 ID 不变）", agent.name);
+  if (name === null || name.trim() === agent.name) return;
+  try {
+    await api(`/api/agents/${encodeURIComponent(agentId)}`, { method: "PATCH", body: { name: name.trim() } });
+    toast("执行者名称已更新。");
+    await loadAgents(true);
+    await loadTasks();
+    await loadOverview();
+  } catch (err) {
+    showError(`改名失败：${err.message}`);
+  }
+}
+
+async function toggleAgent(agentId) {
+  const agent = agentById(agentId);
+  if (!agent) return;
+  if (agent.enabled && !window.confirm(`停用「${agent.name}」？历史任务仍保留该执行者，但新建和改派时不再提供。`)) return;
+  try {
+    await api(`/api/agents/${encodeURIComponent(agentId)}`, { method: "PATCH", body: { enabled: !agent.enabled } });
+    toast(agent.enabled ? `已停用「${agent.name}」。` : `已启用「${agent.name}」。`);
+    await loadAgents(true);
+    await loadTasks();
+  } catch (err) {
+    showError(`更新执行者失败：${err.message}`);
+  }
+}
+
 /* ---------- 任务 ---------- */
 
 function filterParams() {
@@ -634,6 +793,7 @@ function filterParams() {
     project_id: "filter-project",
     status: "filter-status",
     priority: "filter-priority",
+    agent: "filter-agent",
     q: "filter-query",
   };
   for (const [key, id] of Object.entries(map)) {
@@ -913,7 +1073,7 @@ function taskRow(task) {
         <select class="status status-select s-${escapeHtml(task.status)}" data-status-task="${taskId}" title="修改状态" aria-label="修改 ${taskId} 状态">${options}</select>
       </td>
       <td><span class="prio p-${escapeHtml(task.priority)}">${escapeHtml(task.priority)}</span></td>
-      <td class="tproject">${escapeHtml(task.assigned_agent)}</td>
+      <td class="tproject">${escapeHtml(agentLabel(task.assigned_agent))}${agentBadge(task.assigned_agent)}</td>
       <td class="ttime">${escapeHtml(task.updated_at)}</td>
       <td class="tactions">${actions}</td>
     </tr>`;
@@ -1141,7 +1301,7 @@ function renderDetail(data) {
         <span class="muted">${t.status_source === "auto" ? "（随交接记录自动同步）" : "（人工设置）"}</span>
       </dd>
       <dt>优先级</dt><dd><span class="prio p-${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span></dd>
-      <dt>执行 Agent</dt><dd>${escapeHtml(t.assigned_agent)}</dd>
+      <dt>执行 Agent</dt><dd>${escapeHtml(agentLabel(t.assigned_agent))}${agentBadge(t.assigned_agent)}${agentById(t.assigned_agent)?.note ? ` <span class="muted">${escapeHtml(agentById(t.assigned_agent).note)}</span>` : ""}</dd>
       <dt>创建时间</dt><dd>${escapeHtml(t.created_at)}</dd>
       <dt>更新时间</dt><dd>${escapeHtml(t.updated_at)}</dd>
       <dt>交接请求</dt><dd>${fileLink("打开请求", files.source_handoff)}</dd>
@@ -1719,7 +1879,9 @@ async function importHandoff(handoffId) {
 
 async function openCreateDialog() {
   await loadSettings();
+  await loadAgents();
   document.getElementById("task-form").reset();
+  fillAgentSelect("form-agent", { current: "未指派" });
   const projectOptions = state.projects.map(
     (p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}（${escapeHtml(p.id)}）</option>`
   ).join("");
@@ -1808,6 +1970,8 @@ async function openEditDialog(taskId, trigger) {
     const data = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
     const t = data.task;
     state.editing = { taskId: t.task_id, baseRevision: t.revision, conflict: false, latest: null };
+    await loadAgents();
+    fillAgentSelect("edit-agent", { includeDisabled: true, current: t.assigned_agent });
     document.getElementById("edit-title").value = t.title;
     document.getElementById("edit-priority").value = t.priority;
     document.getElementById("edit-agent").value = t.assigned_agent;
@@ -2183,7 +2347,7 @@ function bindEvents() {
     renderRecent();
   });
 
-  for (const id of ["filter-project", "filter-status", "filter-priority"]) {
+  for (const id of ["filter-project", "filter-status", "filter-priority", "filter-agent"]) {
     document.getElementById(id).addEventListener("change", loadTasks);
   }
   let searchTimer = null;
@@ -2192,6 +2356,16 @@ function bindEvents() {
     searchTimer = setTimeout(loadTasks, 260);
   });
 
+  document.getElementById("agent-form").addEventListener("submit", createAgent);
+  document.addEventListener("click", (event) => {
+    const editBtn = event.target.closest("[data-agent-edit]");
+    if (editBtn) {
+      renameAgent(editBtn.dataset.agentEdit);
+      return;
+    }
+    const toggleBtn = event.target.closest("[data-agent-toggle]");
+    if (toggleBtn) toggleAgent(toggleBtn.dataset.agentToggle);
+  });
   document.getElementById("new-task-btn").addEventListener("click", openCreateDialog);
   document.getElementById("delete-completed-btn").addEventListener("click", deleteCompletedTasks);
   document.getElementById("archive-completed-btn").addEventListener("click", archiveCompletedTasks);

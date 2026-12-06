@@ -17,7 +17,7 @@
       document.documentElement.dataset.themeChoice = choice;
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=20261201d">
+  <link rel="stylesheet" href="/style.css?v=20261206a">
 </head>
 <body>
   <header class="topbar">
@@ -122,6 +122,9 @@
             <option value="">全部</option><option>高</option><option>中</option><option>低</option>
           </select>
         </label>
+        <label>执行者
+          <select id="filter-agent"><option value="">全部</option></select>
+        </label>
         <label class="grow">搜索
           <input id="filter-query" type="search" placeholder="任务名称 / ID / 描述">
         </label>
@@ -183,6 +186,16 @@
           <label class="check"><input type="checkbox" id="allow-desktop-notifications"> 允许桌面弹出提醒</label>
           <p class="hint">关闭只停止新的 Windows 桌面弹窗，不影响看板里的待审查状态、托盘状态与手动打开；重新开启只提醒之后的新事件，不补历史。</p>
         </article>
+        <article class="settings-card agent-settings">
+          <h3>执行 Agent</h3>
+          <p class="hint">内置 MiniMax 可用于 MiniMax M4 的纯前端、美术与交互任务；Hub 不自动调用模型，缺少原生执行连接时会标为「人工交接」。Agent 名称只是分工标签，不是授权或领取凭据。</p>
+          <div id="agent-list" class="agent-list"><div class="empty">正在读取执行者…</div></div>
+          <form id="agent-form" class="agent-form">
+            <input id="agent-name" maxlength="40" placeholder="新执行者显示名" aria-label="新执行者显示名">
+            <input id="agent-note" maxlength="200" placeholder="用途说明（可选）" aria-label="用途说明">
+            <button type="submit" class="btn btn-sm btn-primary">新增自定义</button>
+          </form>
+        </article>
       </div>
     </section>
 
@@ -217,7 +230,7 @@
           <select id="form-priority"><option>高</option><option selected>中</option><option>低</option></select>
         </label>
         <label>执行 Agent
-          <select id="form-agent"><option>未指派</option><option>DSH</option><option>Codex</option><option>人工</option></select>
+          <select id="form-agent"></select>
         </label>
         <label>初始状态
           <select id="form-status">
@@ -266,7 +279,7 @@
           <select id="edit-priority"><option>高</option><option>中</option><option>低</option></select>
         </label>
         <label>执行 Agent
-          <select id="edit-agent"><option>未指派</option><option>DSH</option><option>Codex</option><option>人工</option></select>
+          <select id="edit-agent"></select>
         </label>
         <label class="span-2">任务描述
           <textarea id="edit-description" rows="6"></textarea>
@@ -348,6 +361,6 @@
     <div id="detail-body" class="detail-body"><div class="empty">读取中…</div></div>
   </dialog>
 
-  <script src="/app.js?v=20261201e"></script>
+  <script src="/app.js?v=20261206a"></script>
 </body>
 </html>

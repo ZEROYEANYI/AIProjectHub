@@ -439,7 +439,37 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, **app.overview()})
 
         if method == "GET" and path == "/api/settings":
-            return self._json(200, {"ok": True, "settings": {"task_policy": app.pm.task_policy()}})
+            return self._json(200, {"ok": True, "settings": {
+                "task_policy": app.pm.task_policy(),
+                "agents": app.pm.agent_list(),
+            }})
+
+        if method == "GET" and path == "/api/agents":
+            return self._json(200, {"ok": True, "agents": app.pm.agent_list()})
+
+        if method == "POST" and path == "/api/agents":
+            body = self._body()
+            try:
+                agent = app.pm.add_agent(str(body.get("name") or ""), str(body.get("note") or ""))
+            except ConfigError as exc:
+                raise TaskError("invalid_agent", str(exc)) from exc
+            return self._json(201, {"ok": True, "agent": agent})
+
+        if method == "PATCH" and len(parts) == 3 and parts[:2] == ["api", "agents"]:
+            body = self._body()
+            name = body.get("name")
+            enabled = body.get("enabled")
+            if name is None and enabled is None:
+                raise TaskError("invalid_agent", "至少提供 name 或 enabled")
+            try:
+                agent = app.pm.update_agent(
+                    parts[2],
+                    name=str(name) if name is not None else None,
+                    enabled=enabled,
+                )
+            except ConfigError as exc:
+                raise TaskError("invalid_agent", str(exc)) from exc
+            return self._json(200, {"ok": True, "agent": agent})
 
         if method == "GET" and path == "/api/projects":
             return self._json(200, {"ok": True, "projects": app.project_cards()})
@@ -500,7 +530,10 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
                 )
             except ConfigError as exc:
                 raise TaskError("invalid_settings", str(exc)) from exc
-            return self._json(200, {"ok": True, "settings": {"task_policy": policy}})
+            return self._json(200, {"ok": True, "settings": {
+                "task_policy": policy,
+                "agents": app.pm.agent_list(),
+            }})
 
         if method == "POST" and path == "/api/tasks":
             body = self._body()

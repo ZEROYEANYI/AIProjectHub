@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from typing import Any
 
 from git_reader import read_git_cached
@@ -16,6 +17,15 @@ from git_reader import read_git_cached
 REQUIRED_PROJECT_FIELDS = ("id", "name", "code_prefix", "root")
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_TASK_POLICY = {"allow_unregistered_projects": False, "allow_ai_delete": False, "require_scopes": False, "allow_desktop_notifications": True}
+AGENT_NAME_MAX = 40
+AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]{1,60}$")
+DEFAULT_AGENTS = [
+    {"id": "DSH", "name": "DSH", "builtin": True, "enabled": True, "mode": "native", "note": "当前本机执行端"},
+    {"id": "Codex", "name": "Codex", "builtin": True, "enabled": True, "mode": "native", "note": "代码执行端"},
+    {"id": "人工", "name": "人工", "builtin": True, "enabled": True, "mode": "manual", "note": "人工执行"},
+    {"id": "未指派", "name": "未指派", "builtin": True, "enabled": True, "mode": "unassigned", "note": "尚未指定执行者"},
+    {"id": "MiniMax", "name": "MiniMax", "builtin": True, "enabled": True, "mode": "manual", "note": "可用于 MiniMax M4；Hub 不自动调用，需人工交接"},
+]
 
 
 class ConfigError(RuntimeError):
@@ -101,6 +111,7 @@ class ProjectManager:
 
         self.config = raw
         self.projects = projects
+        self.agents = self._normalize_agents(raw.get("agents"))
 
     def get(self, project_id: str) -> dict[str, Any] | None:
         for project in self.projects:
@@ -132,6 +143,118 @@ class ProjectManager:
                 if isinstance(raw.get(key), bool):
                     policy[key] = raw[key]
         return policy
+
+    def _normalize_agents(self, raw: Any) -> list[dict[str, Any]]:
+        """内置执行者始终存在；自定义项保留稳定 id，显示名可改但不可重名。"""
+        builtin = {item["id"]: dict(item) for item in DEFAULT_AGENTS}
+        agents = [dict(item) for item in DEFAULT_AGENTS]
+        seen_ids = set(builtin)
+        seen_names = {item["name"].casefold() for item in DEFAULT_AGENTS}
+        if raw is None:
+            return agents
+        if not isinstance(raw, list):
+            raise ConfigError("agents 必须是数组")
+        if len(raw) > 100:
+            raise ConfigError("自定义执行者不能超过 100 个")
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ConfigError(f"agents[{index}] 不是对象")
+            agent_id = str(item.get("id") or "").strip()
+            if not agent_id:
+                raise ConfigError(f"agents[{index}] 缺少 id")
+            if agent_id in builtin:
+                # 内置项的名称、启停和模式由程序固定，不允许通过配置漂移。
+                continue
+            if not AGENT_ID_RE.match(agent_id):
+                raise ConfigError(f"执行者 id 非法：{agent_id}")
+            if agent_id in seen_ids:
+                raise ConfigError(f"执行者 id 重复：{agent_id}")
+            name = str(item.get("name") or "").strip()
+            self._validate_agent_name(name, seen_names)
+            seen_ids.add(agent_id)
+            seen_names.add(name.casefold())
+            agents.append({
+                "id": agent_id,
+                "name": name,
+                "builtin": False,
+                "enabled": bool(item.get("enabled", True)),
+                "mode": "manual",
+                "note": str(item.get("note") or "").strip()[:200],
+            })
+        return agents
+
+    @staticmethod
+    def _validate_agent_name(name: str, seen: set[str] | None = None) -> str:
+        name = (name or "").strip()
+        if not name:
+            raise ConfigError("执行者显示名不能为空")
+        if len(name) > AGENT_NAME_MAX:
+            raise ConfigError(f"执行者显示名不能超过 {AGENT_NAME_MAX} 字符")
+        if any(ord(ch) < 32 for ch in name):
+            raise ConfigError("执行者显示名不能包含控制字符")
+        if seen is not None and name.casefold() in seen:
+            raise ConfigError(f"执行者显示名重复：{name}")
+        return name
+
+    def agent_list(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self.agents]
+
+    def enabled_agent_ids(self) -> set[str]:
+        return {item["id"] for item in self.agents if item.get("enabled")}
+
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        for item in self.agents:
+            if item["id"] == agent_id:
+                return dict(item)
+        return None
+
+    def add_agent(self, name: str, note: str = "") -> dict[str, Any]:
+        name = self._validate_agent_name(name, {item["name"].casefold() for item in self.agents})
+        with open(self.config_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        agents = self._normalize_agents(raw.get("agents"))
+        while True:
+            agent_id = f"agent-{uuid.uuid4().hex[:8]}"
+            if not any(item["id"] == agent_id for item in agents):
+                break
+        agents.append({
+            "id": agent_id,
+            "name": name,
+            "builtin": False,
+            "enabled": True,
+            "mode": "manual",
+            "note": (note or "").strip()[:200],
+        })
+        raw["agents"] = agents
+        self._write_config(raw)
+        self.load()
+        return self.get_agent(agent_id) or {}
+
+    def update_agent(self, agent_id: str, name: str | None = None,
+                     enabled: bool | None = None) -> dict[str, Any]:
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            raise ConfigError(f"执行者不存在：{agent_id}")
+        if agent.get("builtin"):
+            raise ConfigError("内置执行者不可改名或停用")
+        with open(self.config_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        agents = self._normalize_agents(raw.get("agents"))
+        for item in agents:
+            if item["id"] != agent_id:
+                continue
+            if name is not None:
+                others = {a["name"].casefold() for a in agents if a["id"] != agent_id}
+                item["name"] = self._validate_agent_name(name, others)
+            if enabled is not None:
+                if not isinstance(enabled, bool):
+                    raise ConfigError("enabled 必须是布尔值")
+                item["enabled"] = enabled
+            break
+        raw["agents"] = agents
+        self._write_config(raw)
+        self.load()
+        return self.get_agent(agent_id) or {}
 
     def _write_config(self, raw: dict[str, Any]) -> None:
         tmp = f"{self.config_path}.tmp-{os.getpid()}"
