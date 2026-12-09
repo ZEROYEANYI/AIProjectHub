@@ -21,7 +21,14 @@ python scripts/projecthub_client.py projects
 - `version_too_old`：提示升级 Hub；`unreachable`：先确认服务是否启动，不要反复换端口猜。
 - `multi_instance`：把实例列给用户，请其指定或停掉多余实例，不自动挑。
 
-查看、认领或回交已有项目任务时，项目匹配用当前会话目录与 `git rev-parse --show-toplevel`。以下情况停下并请用户指定，**不写状态、不改代码**：`no_match`、`ambiguous_project`、`repo_outside`、`cross_project`。
+查看、认领或回交已登记项目的任务时，项目匹配用当前会话目录与 `git rev-parse --show-toplevel`。以下情况停下并请用户指定，**不写状态、不改代码**：`no_match`、`ambiguous_project`、`repo_outside`、`cross_project`。
+
+### 无项目任务
+
+- 用户明确给出任务号或已明确交办该卡时，先用 `show <任务号>` 核对卡片。仅 Hub 返回的 `project_id` 确实为空字符串时，才按无项目任务处理；不能把有项目但目录未匹配、未知项目或跨项目任务按无项目处理。
+- 预览、认领（以及确需授权时的 approve）和回交都用同一任务号，不加 `--project`。`--cwd` 仍指向实际工作目录。用户只要求查看时不要认领；无项目不是越权理由。
+- 非 DSH 执行者在 claim 和 report 显式传 `--agent <执行者 ID>`，与用户交办和卡片指派一致，例如 `--agent MiniMax`。不猜执行者、不代其他 Agent 认领。客户端或服务端过旧时升级后重试，不换项目、不跳过校验。
+- 产物留在实际工作目录。报告默认写入 Hub 报告目录；需要附件时，把获准提交的必要证据副本放进同一卡的报告目录，不扩大 Hub 文件白名单。回交后复读同一任务，核对状态为「待审查」且归属仍为空。
 
 ### 建立任务单
 
@@ -104,7 +111,7 @@ python scripts/projecthub_client.py report AL-0001 --cwd <会话工作目录> --
 
 ## 6. 常见问题
 
-- **目录匹配失败**：显式 `--cwd`；仍失败就停下来问用户项目登记。
+- **已登记项目任务目录匹配失败**：显式 `--cwd`；仍失败就停下来问用户项目登记。
 - **接口 409**：读错误码与详情，先刷新任务再决定；不要用新 operation id 绕过冲突。
 - **版本太旧**：让用户升级 Hub，不要继续写。
 - **脚本读不到**：Skill 通常在 `~/.dsh/skills/projecthub/scripts/`；沙箱受限时说明限制，按 README 的 HTTP 契约调用，不扫端口、不连非回环地址。

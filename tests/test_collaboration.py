@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,112 @@ class Fixture:
         self.httpd.server_close()
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+
+class StandaloneTaskCliTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.close)
+        workspace = tempfile.TemporaryDirectory(prefix="ph-unregistered-")
+        self.addCleanup(workspace.cleanup)
+        self.workspace = Path(workspace.name)
+        status, _ = self.fx.request("PATCH", "/api/settings", {
+            "task_policy": {"allow_unregistered_projects": True},
+        })
+        self.assertEqual(status, 200)
+
+    def standalone(self, **fields):
+        status, result = self.fx.request("POST", "/api/tasks", {
+            "title": "Standalone", "assigned_agent": "MiniMax", **fields,
+        })
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result["task"]["project_id"], "")
+        return result["task"]["task_id"]
+
+    def cli(self, command, task_id, *args, cwd=None, error=None):
+        script = Path(ROOT) / "dsh-skill/projecthub/scripts/projecthub_client.py"
+        result = subprocess.run([
+            sys.executable, str(script), "--endpoint", self.fx.url("").rstrip("/"),
+            "--json", command, task_id,
+            "--cwd", str(cwd or self.workspace), *args,
+        ], cwd=self.workspace, capture_output=True, encoding="utf-8", timeout=20,
+           env={**os.environ, "PYTHONUTF8": "1"})
+        if error:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            output = result.stdout + result.stderr
+            self.assertIn(error, output)
+            return output
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def read_task(self, task_id):
+        return self.fx.request("GET", f"/api/tasks/{task_id}")[1]["task"]
+
+    def test_standalone_minimax_cycle_preserves_task_and_file_boundaries(self):
+        task_id = self.standalone()
+        preview = self.cli("preview", task_id)
+        self.assertEqual(preview["task"]["revision"], 0)
+        self.assertIn("无项目", preview["preview"])
+        self.assertEqual(self.read_task(task_id)["status"], "待执行")
+        self.cli("claim", task_id, "--operation-id", "claim-wrong", "--yes",
+                 error="不能认领")
+        self.assertEqual(self.read_task(task_id)["revision"], 0)
+        claim = ("--agent", "MiniMax", "--operation-id", "claim-standalone", "--yes")
+        self.cli("claim", task_id, *claim)
+        self.cli("claim", task_id, *claim)
+        self.assertEqual(self.read_task(task_id)["revision"], 1)
+
+        evidence = self.workspace / "evidence.txt"
+        evidence.write_text("evidence", encoding="utf-8")
+        report = ("--operation-id", "report-standalone", "--summary", "Verified", "--yes")
+        self.cli("report", task_id, *report, error="必须由卡上对应的执行者回交")
+        self.cli("report", task_id, *report, "--agent", "MiniMax",
+                 "--evidence", str(evidence), error="不在允许读取的目录内")
+        self.assertEqual(self.read_task(task_id)["status"], "进行中")
+        # Correcting the evidence changes the input, so use a new operation ID.
+        allowed = Path(self.fx.tmp) / "data" / "reports" / task_id / "evidence.txt"
+        allowed.parent.mkdir(parents=True, exist_ok=True)
+        allowed.write_text("evidence copy", encoding="utf-8")
+        report = ("--operation-id", "report-with-evidence", "--summary", "Verified",
+                  "--agent", "MiniMax", "--evidence", str(allowed), "--yes")
+        self.cli("report", task_id, *report)
+        self.cli("report", task_id, *report)
+        task = self.read_task(task_id)
+        self.assertEqual((task["status"], task["project_id"], task["assigned_agent"], task["revision"]),
+                         ("待审查", "", "MiniMax", 2))
+        self.assertTrue(Path(task["report_path"]).is_file())
+
+    def test_standalone_approval_and_scope_requirement_are_preserved(self):
+        scoped_id = self.standalone(scope_policy="required")
+        self.cli("claim", scoped_id, "--agent", "MiniMax", "--operation-id", "need-scope",
+                 "--yes", error="要求先声明修改范围")
+        self.assertEqual(self.read_task(scoped_id)["revision"], 0)
+        task_id = self.standalone()
+        approval = self.cli("approve", task_id, "--summary", "Approved", "--yes")
+        approval_id = re.search(r"apr-[a-f0-9]+", json.dumps(approval)).group()
+        self.cli("claim", task_id, "--agent", "MiniMax", "--operation-id", "approved-claim",
+                 "--approval", approval_id, "--yes")
+        self.cli("report", task_id, "--agent", "MiniMax", "--operation-id", "approved-report",
+                 "--approval", "apr-invalid", "--summary", "Verified", "--yes", error="授权记录不存在或已失效")
+        self.cli("report", task_id, "--agent", "MiniMax", "--operation-id", "approved-report",
+                 "--approval", approval_id, "--summary", "Verified", "--yes")
+        self.assertEqual(self.read_task(task_id)["status"], "待审查")
+
+    def test_registered_and_unknown_nonempty_project_do_not_take_standalone_path(self):
+        registered = self.fx.task("Registered", scope_policy="legacy")["task_id"]
+        for command in ("preview", "claim", "report"):
+            args = ("--operation-id", "blocked", "--summary", "Blocked") if command == "report" else ()
+            self.cli(command, registered, *args, error="不属于任何已登记项目")
+        self.assertEqual(self.cli("preview", registered, cwd=self.fx.repo)["project"], "alpha")
+        self.assertEqual(self.read_task(registered)["revision"], 0)
+        self.cli("preview", self.standalone(), "--project", "alpha", error="不应传入 --project")
+        status, result = self.fx.request("POST", "/api/tasks", {
+            "title": "Unknown", "project_id": "unknown-not-registered",
+        })
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result["task"]["project_id"], "unknown-not-registered")
+        self.cli("preview", result["task"]["task_id"], cwd=self.fx.repo, error="跨项目操作已停止")
 
 
 class CollaborationTests(unittest.TestCase):

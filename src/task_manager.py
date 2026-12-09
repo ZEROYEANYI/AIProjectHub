@@ -522,10 +522,15 @@ class TaskManager:
                         f"任务状态为「{row['status']}」，当前不能领取",
                         {"task": dict(row), "claimable": sorted(CLAIMABLE_STATUSES)},
                     )
-                if row["assigned_agent"] not in ("DSH", "未指派"):
+                if row["project_id"] == "":
+                    # The requested agent has already been checked against the enabled registry.
+                    compatible = agent not in {"未指派", "人工"} and row["assigned_agent"] in (agent, "未指派")
+                else:
+                    compatible = row["assigned_agent"] in ("DSH", "未指派")
+                if not compatible:
                     raise TaskError(
                         "not_assignable",
-                        f"任务执行者是「{row['assigned_agent']}」，DSH 不能领取",
+                        f"任务执行者是「{row['assigned_agent']}」，{agent} 不能认领",
                         {"task": dict(row)},
                     )
                 cursor = conn.execute(

@@ -485,12 +485,33 @@ def acceptance_lines(task: dict[str, Any]) -> list[str]:
     return lines
 
 
+def resolve_task_project(
+    endpoint: Endpoint, task: dict[str, Any], cwd: str, project_id: str | None
+) -> tuple[dict[str, Any], str, list[str]]:
+    # Only a card explicitly stored without a project qualifies. An unknown
+    # nonempty project ID, a missing field or no_match must not unlock writes.
+    if task.get("project_id") == "":
+        if project_id:
+            raise ClientError("cross_project", "这是无项目任务，不应传入 --project。")
+        return {"id": ""}, "", []
+    project, root, warnings = resolve_project(cwd, list_projects(endpoint), project_id)
+    if str(task.get("project_id")) != str(project.get("id")):
+        raise ClientError(
+            "cross_project",
+            f"任务 {task.get('task_id')} 属于项目 {task.get('project_id')}，当前匹配 {project.get('id')}。",
+            "跨项目操作已停止；请核对任务归属和工作目录。",
+        )
+    return project, root, warnings
+
+
 def format_preview(task: dict[str, Any], cwd: str, matched_root: str, reports_dir: str) -> str:
     acceptance = acceptance_lines(task)
     output = [
         f"任务：{task.get('task_id')} · {task.get('status')} · 优先级 {task.get('priority')}",
-        f"项目：{task.get('project_id')}",
+        f"项目：{task.get('project_id') or '无项目'}",
         f"工作目录：{cwd}",
+        f"执行者：{task.get('assigned_agent') or '未指派'}",
+        "匹配登记根：不适用（无项目）" if task.get("project_id") == "" else
         f"匹配登记根：{matched_root or '（显式指定，未匹配到登记根）'}",
         f"目标：{task.get('title')}",
         *([f"返工内容（本轮要求）：{task.get('rework_note')}"] if task.get("rework_note") else []),
@@ -531,9 +552,9 @@ def claim_task(
     operation_id: str = "",
     approval_id: str = "",
     workspace: str = "",
+    *, agent: str = "DSH", task: dict[str, Any] | None = None,
 ) -> str:
-    detail = get_task(endpoint, task_id)
-    task = detail["task"]
+    task = task if task is not None else get_task(endpoint, task_id)["task"]
     operation_id = (operation_id or "").strip()
     if not operation_id:
         raise ClientError(
@@ -559,7 +580,7 @@ def claim_task(
         "POST",
         {
             "expected_revision": task.get("revision"),
-            "agent": "DSH",
+            "agent": agent,
             "operation_id": operation_id,
             "approval_id": approval_id,
             "workspace": workspace or cwd,
@@ -703,9 +724,9 @@ def approve_task(
     checks: list[str],
     evidence: list[str],
     risk: str,
+    *, task: dict[str, Any] | None = None,
 ) -> str:
-    detail = get_task(endpoint, task_id)
-    task = detail["task"]
+    task = task if task is not None else get_task(endpoint, task_id)["task"]
     preview = format_preview(task, cwd, matched_root, endpoint.reports_dir)
     scope = {
         "summary": summary or f"执行 {task.get('task_id')}",
@@ -769,9 +790,9 @@ def report_task(
     yes: bool,
     approval_id: str = "",
     workspace: str = "",
+    *, task: dict[str, Any] | None = None,
 ) -> str:
-    detail = get_task(endpoint, task_id)
-    task = detail["task"]
+    task = task if task is not None else get_task(endpoint, task_id)["task"]
     if task.get("status") in CLOSED_STATUSES:
         raise ClientError("invalid_state", f"任务状态为「{task.get('status')}」，不能回交")
     operation_id = (operation_id or "").strip()
@@ -1028,6 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim.add_argument("task_id")
     claim.add_argument("--cwd", default=None)
     claim.add_argument("--project", dest="project_id")
+    claim.add_argument("--agent", default="DSH", help="认领者；无项目任务可指定 Hub 中启用的执行者")
     claim.add_argument("--yes", action="store_true", help="提交已交办任务的认领；省略时仅预览")
     claim.add_argument(
         "--operation-id",
@@ -1084,6 +1106,7 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--summary", required=True)
     report.add_argument("--cwd", default=None)
     report.add_argument("--project", dest="project_id")
+    report.add_argument("--agent", default="DSH", help="无项目任务回交时核对的执行者")
     report.add_argument("--changed-file", action="append", default=[])
     report.add_argument("--check", action="append", default=[])
     report.add_argument("--evidence", action="append", default=[])
@@ -1140,16 +1163,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any] | str, int]:
 
     if args.command == "preview":
         detail = get_task(endpoint, args.task_id)
-        project, matched_root, warnings = resolve_project(
-            cwd, list_projects(endpoint), args.project_id
-        )
-        if str(detail["task"].get("project_id")) != str(project.get("id")):
-            raise ClientError(
-                "cross_project",
-                f"任务 {detail['task'].get('task_id')} 属于项目 {detail['task'].get('project_id')}，"
-                f"但当前目录匹配到 {project.get('id')}",
-                "跨项目操作已停止；请用户确认是否切换目录或显式指定项目",
-            )
+        task = detail["task"]
+        project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, args.project_id)
         text = format_preview(detail["task"], cwd, matched_root, endpoint.reports_dir)
         if warnings:
             text += "\n注意：" + "；".join(warnings)
@@ -1180,31 +1195,27 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any] | str, int]:
         return verify_command(endpoint, args), EXIT_OK
 
     if args.command == "approve":
-        project, matched_root, warnings = resolve_project(cwd, list_projects(endpoint), args.project_id)
         detail = get_task(endpoint, args.task_id)
-        if str(detail["task"].get("project_id")) != str(project.get("id")):
-            raise ClientError("cross_project", "任务不属于当前目录匹配的项目", "跨项目授权已停止；请用户确认")
+        task = detail["task"]
+        project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, args.project_id)
         text = approve_task(
             endpoint, args.task_id, cwd, project, matched_root, args.yes,
             args.workspace, args.git_root, args.summary,
-            args.changed_file, args.check, args.evidence, args.risk,
+            args.changed_file, args.check, args.evidence, args.risk, task=task,
         )
         if warnings:
             text += "\n注意：" + "；".join(warnings)
         return text, EXIT_OK
 
     if args.command == "claim":
-        project, matched_root, warnings = resolve_project(cwd, list_projects(endpoint), args.project_id)
         detail = get_task(endpoint, args.task_id)
-        if str(detail["task"].get("project_id")) != str(project.get("id")):
-            raise ClientError(
-                "cross_project",
-                f"任务属于项目 {detail['task'].get('project_id')}，当前目录匹配到 {project.get('id')}",
-                "跨项目领取已停止；请用户确认",
-            )
+        task = detail["task"]
+        project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, args.project_id)
+        if task.get("project_id") != "" and args.agent != "DSH":
+            raise ClientError("not_assignable", "已登记项目任务仍使用原有的 DSH 认领流程。")
         text = claim_task(
             endpoint, args.task_id, cwd, project, matched_root, args.yes,
-            args.operation_id, args.approval, args.workspace,
+            args.operation_id, args.approval, args.workspace, agent=args.agent, task=task,
         )
         if warnings:
             text += "\n注意：" + "；".join(warnings)
@@ -1212,13 +1223,10 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any] | str, int]:
 
     if args.command == "report":
         detail = get_task(endpoint, args.task_id)
-        project, matched_root, warnings = resolve_project(cwd, list_projects(endpoint), args.project_id)
-        if str(detail["task"].get("project_id")) != str(project.get("id")):
-            raise ClientError(
-                "cross_project",
-                f"任务属于项目 {detail['task'].get('project_id')}，当前目录匹配到 {project.get('id')}",
-                "跨项目回交已停止；请用户确认",
-            )
+        task = detail["task"]
+        project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, args.project_id)
+        if task.get("project_id") == "" and task.get("assigned_agent") != args.agent:
+            raise ClientError("not_assignable", "无项目任务必须由卡上对应的执行者回交。")
         text = report_task(
             endpoint,
             args.task_id,
@@ -1232,6 +1240,9 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any] | str, int]:
             args.status,
             args.report_file,
             args.yes,
+            args.approval,
+            (args.workspace or cwd) if args.approval else args.workspace,
+            task=task,
         )
         if warnings:
             text += "\n注意：" + "；".join(warnings)
