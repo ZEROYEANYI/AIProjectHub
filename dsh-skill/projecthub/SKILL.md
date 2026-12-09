@@ -21,7 +21,14 @@ python scripts/projecthub_client.py projects
 - `version_too_old`：提示升级 Hub；`unreachable`：先确认服务是否启动，不要反复换端口猜。
 - `multi_instance`：把实例列给用户，请其指定或停掉多余实例，不自动挑。
 
-项目匹配用当前会话目录与 `git rev-parse --show-toplevel`。以下情况停下并请用户指定，**不写状态、不改代码**：`no_match`、`ambiguous_project`、`repo_outside`、`cross_project`。
+查看、认领或回交已有项目任务时，项目匹配用当前会话目录与 `git rev-parse --show-toplevel`。以下情况停下并请用户指定，**不写状态、不改代码**：`no_match`、`ambiguous_project`、`repo_outside`、`cross_project`。
+
+### 建立任务单
+
+- 用户明确要求建卡时，先按用户指定或明确可判断的归属匹配项目。若确实不属任何项目（例如本机工具、个人杂项），或当前目录匹配返回 `no_match`，不要仅凭没有项目或 Git 根目录就拒绝建卡；先确认任务没有明确归属，再读取同一 Hub 的 `GET /api/settings`。
+- `settings.task_policy.allow_unregistered_projects = true` 时，可用 `POST /api/tasks` 建立无项目任务：省略 `project_id`（或留空），也不传 `project`、不虚构项目、不为建卡自动注册项目。若开关关闭且找不到明确归属，说明需要指定项目或开启开关；除非用户明确要求，不代改设置。若多个项目都有可能或任务明确属于另一项目，先核清归属，不用无项目任务掩盖冲突。
+- 建卡只登记任务。用户本次未明确指定执行者时，不传 `assigned_agent`（界面保留「未指派」），正文也不写默认执行者或模型，不替用户选，不为此追问。明确指定时才填写对应执行者；仅建卡不认领、不启动 Agent，也不标「进行中」。
+- 按本机接口契约提交（`X-ProjectHub: 1`）；成功后读回编号、项目归属和执行者。先核对实际错误再报告，不把会话的项目匹配错误当成 Hub 禁止建卡。
 
 ## 2. 查看与预览（只读）
 
