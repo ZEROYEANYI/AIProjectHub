@@ -483,7 +483,7 @@ class TaskManager:
                 if row["status"] == "进行中" and row["assigned_agent"] == agent:
                     raise TaskError(
                         "already_claimed",
-                        "任务已由 DSH 领取；重试领取请复用原来的 operation_id，不要换新 id",
+                        f"任务已由 {row['assigned_agent']} 领取；重试领取请复用原来的 operation_id，不要换新 id",
                         {"task": dict(row), "claim_operation_id": row["claim_operation_id"]},
                     )
                 if row["status"] == "进行中" and row["assigned_agent"] not in ("未指派", agent):
@@ -522,11 +522,9 @@ class TaskManager:
                         f"任务状态为「{row['status']}」，当前不能领取",
                         {"task": dict(row), "claimable": sorted(CLAIMABLE_STATUSES)},
                     )
-                if row["project_id"] == "":
-                    # The requested agent has already been checked against the enabled registry.
-                    compatible = agent not in {"未指派", "人工"} and row["assigned_agent"] in (agent, "未指派")
-                else:
-                    compatible = row["assigned_agent"] in ("DSH", "未指派")
+                # 已登记项目与无项目任务规则一致：卡片指派给某个已启用执行者时，只有该执行者能认领；
+                # 未指派的卡片允许任一已启用执行者认领（agent 已在上面按启用名单校验过）。
+                compatible = agent not in {"未指派", "人工"} and row["assigned_agent"] in (agent, "未指派")
                 if not compatible:
                     raise TaskError(
                         "not_assignable",
@@ -745,7 +743,8 @@ class TaskManager:
                 rework_history = ""
                 if row["rework_note"]:
                     rework_history = f"[{now_text()}] 返工内容（本轮已处理）：{row['rework_note']}"
-                block = [f"[{now_text()}] DSH 回交 operation_id={operation_id} 状态={status}", f"摘要：{summary}"]
+                agent_label = row["assigned_agent"] or "DSH"
+                block = [f"[{now_text()}] {agent_label} 回交 operation_id={operation_id} 状态={status}", f"摘要：{summary}"]
                 if evidence:
                     block.append("证据：" + "；".join(evidence))
                 if note.strip():

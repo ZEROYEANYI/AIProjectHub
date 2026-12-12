@@ -1049,7 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim.add_argument("task_id")
     claim.add_argument("--cwd", default=None)
     claim.add_argument("--project", dest="project_id")
-    claim.add_argument("--agent", default="DSH", help="认领者；无项目任务可指定 Hub 中启用的执行者")
+    claim.add_argument("--agent", default="DSH", help="认领者，默认 DSH；卡片指派给其他执行者时传对应的 --agent")
     claim.add_argument("--yes", action="store_true", help="提交已交办任务的认领；省略时仅预览")
     claim.add_argument(
         "--operation-id",
@@ -1211,8 +1211,6 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any] | str, int]:
         detail = get_task(endpoint, args.task_id)
         task = detail["task"]
         project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, args.project_id)
-        if task.get("project_id") != "" and args.agent != "DSH":
-            raise ClientError("not_assignable", "已登记项目任务仍使用原有的 DSH 认领流程。")
         text = claim_task(
             endpoint, args.task_id, cwd, project, matched_root, args.yes,
             args.operation_id, args.approval, args.workspace, agent=args.agent, task=task,

@@ -128,17 +128,20 @@ def _handler(hub: FakeHub):
                     and task.get("claim_operation_id") == body.get("operation_id")
                 ):
                     return self._json(200, {"ok": True, "task": task, "duplicate": True})
-                if task["status"] == "进行中" and task["assigned_agent"] == "DSH":
-                    return self._error(409, "already_claimed", "任务已由 DSH 领取")
+                if task["status"] == "进行中" and task["assigned_agent"] == body.get("agent"):
+                    return self._error(409, "already_claimed", f"任务已由 {task['assigned_agent']} 领取")
                 if body.get("expected_revision") != task["revision"] or hub.force_conflict:
                     return self._error(409, "version_conflict", "任务已被其他客户端更新")
                 if task["status"] not in {"待规划", "待执行", "阻塞"}:
                     return self._error(409, "invalid_state", "当前状态不能领取")
-                if task["assigned_agent"] not in {"DSH", "未指派"}:
-                    return self._error(409, "not_assignable", "执行者不是 DSH")
+                if body.get("agent") in {"未指派", "人工"} or task["assigned_agent"] not in {body.get("agent"), "未指派"}:
+                    return self._error(
+                        409, "not_assignable",
+                        f"任务执行者是「{task['assigned_agent']}」，{body.get('agent')} 不能认领",
+                    )
                 task.update(
                     status="进行中",
-                    assigned_agent="DSH",
+                    assigned_agent=body.get("agent"),
                     claim_operation_id=body.get("operation_id"),
                     revision=task["revision"] + 1,
                 )
@@ -422,6 +425,22 @@ class TaskFlowTests(ClientTestBase):
         self.assertEqual(code, 3)
         self.assertIn("已被其他客户端更新", err)
         self.assertEqual(self.hub.claims, 0)
+
+    def test_registered_project_card_is_claimable_by_assignee(self) -> None:
+        self.hub.tasks["AL-0001"].update(assigned_agent="Codex")
+        code, _, err = self.run_cli(
+            "claim", "AL-0001", "--cwd", self.repo, "--yes", "--operation-id", "claim-codex"
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("不能认领", err)
+        self.assertEqual(self.hub.claims, 0)
+        code, out, _ = self.run_cli(
+            "claim", "AL-0001", "--cwd", self.repo, "--yes",
+            "--operation-id", "claim-codex", "--agent", "Codex",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.hub.tasks["AL-0001"]["assigned_agent"], "Codex")
+        self.assertEqual(self.hub.claims, 1)
 
     def test_report_writes_and_is_idempotent(self) -> None:
         self.hub.tasks["AL-0001"].update(status="进行中", assigned_agent="DSH", revision=1)

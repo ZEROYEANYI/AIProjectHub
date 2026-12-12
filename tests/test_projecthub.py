@@ -1712,6 +1712,30 @@ class ConditionalWriteTests(BaseCase):
             self.app.tasks.claim(done["task_id"], 0, "claim-1")
         self.assertEqual(ctx.exception.code, "invalid_state")
 
+    def test_registered_project_claim_follows_assignee(self) -> None:
+        """已登记项目卡由卡片指派的执行者认领，未指派卡任一已启用执行者都可认领。"""
+        codex_task = self._new_task(assigned_agent="Codex")
+        claimed, duplicate = self.app.tasks.claim(
+            codex_task["task_id"], 0, "claim-codex", agent="Codex"
+        )
+        self.assertFalse(duplicate)
+        self.assertEqual(claimed["status"], "进行中")
+        self.assertEqual(claimed["assigned_agent"], "Codex")
+        report_file = self._report_file(codex_task["task_id"], "codex.md")
+        reported, _ = self.app.tasks.report(
+            codex_task["task_id"], "rep-codex", claimed["revision"], "Codex 阶段交付", report_file
+        )
+        self.assertIn("Codex 回交", reported["notes"])
+
+        unassigned = self._new_task()
+        claimed_unassigned, _ = self.app.tasks.claim(
+            unassigned["task_id"], 0, "claim-codex-2", agent="Codex"
+        )
+        self.assertEqual(claimed_unassigned["assigned_agent"], "Codex")
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.claim(self._new_task()["task_id"], 0, "claim-manual", agent="人工")
+        self.assertEqual(ctx.exception.code, "not_assignable")
+
     def test_report_is_idempotent_and_appends(self) -> None:
         task = self._new_task()
         claimed, _ = self.app.tasks.claim(task["task_id"], 0, "claim-1")
