@@ -39,7 +39,7 @@ from project_manager import ConfigError, ProjectManager  # noqa: E402
 from task_manager import TaskError, TaskManager  # noqa: E402
 
 APP_NAME = "ProjectHub"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 ENDPOINT_SCHEMA = 1
 MAX_BODY = 1 << 20
 MAX_INLINE_FILE = 10 << 20

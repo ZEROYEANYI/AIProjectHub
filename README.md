@@ -487,7 +487,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-dist.ps1
 
 输出 `dist\ProjectHub-<版本>-win.zip`，包内同时生成 `DIST_MANIFEST.txt`（文件清单与 SHA-256）。
 
-当前 1.6.0 正式包：`dist\ProjectHub-1.6.0-win.zip`（40 个条目，含 `LICENSE` 与 `DIST_MANIFEST.txt`）。最终字节数与 SHA-256 以 GitHub Release 页和交付报告为准；包内 `DIST_MANIFEST.txt` 列出 39 个文件的哈希与大小，可逐项复核。旧 1.5.5 包保留为 `ProjectHub-1.5.5-win.zip`；更早的 1.5.4 包保留为 `ProjectHub-1.5.4-win-pre-0018.zip`，rc1 保留为 `ProjectHub-1.5.4-win-rc1.zip`。分发清单只包含通用代码、页面、启动/停止/快捷方式/备份脚本、示例配置、README、MIT `LICENSE`、测试，以及 `dsh-skill\projecthub`（DSH skill、主 `SKILL.md`、按需 `APPENDIX.md`、安装脚本与测试），**不包含**：
+当前 1.7.0 正式包：`dist\ProjectHub-1.7.0-win.zip`（41 个条目，含 `LICENSE` 与 `DIST_MANIFEST.txt`）。最终字节数与 SHA-256 以 GitHub Release 页和交付报告为准；包内 `DIST_MANIFEST.txt` 列出 40 个文件的哈希与大小，可逐项复核。上一版 1.6.0 正式包保留为 `ProjectHub-1.6.0-win.zip`；旧 1.5.5 包保留为 `ProjectHub-1.5.5-win.zip`；更早的 1.5.4 包保留为 `ProjectHub-1.5.4-win-pre-0018.zip`，rc1 保留为 `ProjectHub-1.5.4-win-rc1.zip`。分发清单只包含通用代码、页面、启动/停止/快捷方式/备份脚本、示例配置、README、MIT `LICENSE`、测试，以及 `dsh-skill\projecthub`（DSH skill、主 `SKILL.md`、按需 `APPENDIX.md`、安装脚本与测试），**不包含**：
 
 - 本机 `config\projects.json`
 - `data\`、`logs\`、`backups\`、`dist\`
@@ -581,6 +581,6 @@ ProjectHub 自有代码与脚本以 **MIT License** 发布，许可证全文见�
 
 - 源码仓库：<https://github.com/ZEROYEANYI/AIProjectHub>
 - 发布页：<https://github.com/ZEROYEANYI/AIProjectHub/releases>
-- 正式包：`ProjectHub-1.6.0-win.zip`
+- 正式包：`ProjectHub-1.7.0-win.zip`
 
 分发包只包含 ProjectHub 自有代码、页面、脚本、示例配置、测试和 DSH Skill，不包含本机 `config/projects.json`、数据库、日志、备份、历史报告、凭据或本机绝对路径。第三方运行时（Python、Git、Windows PowerShell）不随包分发，仍按其自身许可证使用。

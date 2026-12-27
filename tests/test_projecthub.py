@@ -1280,7 +1280,7 @@ class HttpTests(BaseCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["app"], "ProjectHub")
-        self.assertEqual(body["version"], "1.6.0")
+        self.assertEqual(body["version"], "1.7.0")
         self.assertTrue(body["instance_id"])
         self.assertEqual(body["root_dir"], os.path.abspath(self.fx.root))
         self.assertEqual(body["config"], os.path.abspath(os.path.join(self.fx.root, "config", "projects.json")))

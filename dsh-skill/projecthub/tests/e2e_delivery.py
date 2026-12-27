@@ -131,7 +131,7 @@ def main() -> int:
             except OSError:
                 pass
             time.sleep(0.15)
-        check("隔离 Hub 就绪且项目默认正式", bool(health) and health.get("version") == "1.6.0", str(health))
+        check("隔离 Hub 就绪且项目默认正式", bool(health) and health.get("version") == "1.7.0", str(health))
 
         env = dict(os.environ)
         env["PROJECTHUB_ENDPOINT"] = base
