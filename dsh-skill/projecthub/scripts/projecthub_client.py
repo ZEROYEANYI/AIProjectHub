@@ -21,9 +21,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +35,9 @@ MIN_VERSION = (1, 4, 0)
 TIMEOUT = 3.0
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CLOSED_STATUSES = {"已完成", "已取消"}
+CLAIMABLE_STATUSES = {"待规划", "待执行", "需返工", "阻塞"}
+DELIVERY_LABELS = {"lightweight": "轻量", "standard": "正式"}
+UNCERTAIN_NETWORK_CODES = {"unreachable", "timeout", "bad_response"}
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -860,6 +866,543 @@ def report_task(
     ])
 
 
+# ---------------------------------------------------------------- 轻量交付：start / finish
+
+
+def task_delivery_mode(task: dict[str, Any], project: dict[str, Any] | None = None) -> str:
+    raw = str(
+        task.get("delivery_mode")
+        or task.get("review_tier")
+        or (project or {}).get("review_tier")
+        or "lightweight"
+    ).strip()
+    raw = {"formal": "standard", "正式": "standard", "轻量": "lightweight"}.get(raw, raw.lower())
+    return raw if raw in DELIVERY_LABELS else "lightweight"
+
+
+def _new_operation_id(prefix: str, task_id: str) -> str:
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime())
+    return f"{prefix}-{_safe_filename(task_id)}-{stamp}-{uuid.uuid4().hex[:12]}"
+
+
+def client_state_dir() -> str:
+    """本机客户端幂等记录；放在端点记录旁，不进项目工作目录。"""
+    return os.path.join(os.path.dirname(endpoint_record_path()), "client-state")
+
+
+def _state_key(endpoint: Endpoint, task_id: str, cwd: str, agent: str) -> str:
+    raw = "\0".join((endpoint.instance_id, task_id.upper(), normalize_path(cwd), agent))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _state_path(key: str) -> str:
+    return os.path.join(client_state_dir(), key + ".json")
+
+
+def _load_work_state(key: str) -> dict[str, Any]:
+    path = _state_path(key)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) and state.get("version") == 1 else {}
+
+
+def _save_work_state(key: str, state: dict[str, Any]) -> None:
+    directory = client_state_dir()
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_path, _state_path(key))
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
+def _operation_lock(key: str, task_id: str):
+    """跨进程串行化同一任务/执行者/目录下的 start/finish；不改 Hub 状态。"""
+    directory = client_state_dir()
+    os.makedirs(directory, exist_ok=True)
+    handle = open(os.path.join(directory, key + ".lock"), "a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise ClientError(
+                    "operation_in_progress",
+                    f"另一个 start/finish 正在处理任务 {task_id}。",
+                    "等待它结束并读回状态；不要并发重复操作或换标识接管。",
+                ) from None
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise ClientError(
+                    "operation_in_progress",
+                    f"另一个 start/finish 正在处理任务 {task_id}。",
+                    "等待它结束并读回状态；不要并发重复操作或换标识接管。",
+                ) from None
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def check_has_result(value: str) -> bool:
+    """与 Hub 正式审查一致：只认实际执行结果，计划/跳过/未验证都不算。"""
+    text = (value or "").strip()
+    if not text:
+        return False
+    lowered = text.casefold()
+    skipped = (r"(^|[\s:：])(skip|skipped|not run|not-run|not executed|not verified|pending|"
+               r"未执行|未验证|未跑|跳过|待执行|待验证)([\s:：,，;；]|$)")
+    if re.search(skipped, lowered):
+        return False
+    result_pattern = (r"(\b(ok|pass|passes|passed|fail|fails|failed|success|successful|error)\b|"
+                      r"exit\s*(?:code\s*)?[:=]?\s*\d+|通过|失败|成功|错误|"
+                      r"\d+\s*(?:tests?\s*)?(?:passed|failed|通过|失败))")
+    parts = re.split(r"->|=>", text, maxsplit=1)
+    if len(parts) == 2:
+        outcome = parts[1].strip(" \t.;,，。；:：")
+        return bool(outcome) and bool(re.search(result_pattern, outcome.casefold()))
+    return bool(re.search(result_pattern, lowered))
+
+
+def _finish_fingerprint(
+    mode: str, summary: str, changed: list[str], checks: list[str],
+    unverified: list[str], evidence: list[str], risk: str,
+) -> str:
+    raw = json.dumps(
+        [mode, summary, changed, checks, unverified, evidence, risk],
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def build_finish_report_markdown(
+    task: dict[str, Any], mode: str, operation_id: str, summary: str,
+    changed: list[str], checks: list[str], evidence: list[str],
+    unverified: list[str], risk: str,
+) -> str:
+    formal = mode == "standard"
+    lines = [
+        f"# {task.get('task_id')} · {'交付报告' if formal else '交付摘要'}",
+        "",
+        f"- 任务：{task.get('title')}",
+        f"- 项目：{task.get('project_id') or '无项目'}",
+        f"- 交付模式：{DELIVERY_LABELS[mode]}（{mode}）",
+        f"- operation_id：{operation_id}",
+    ]
+    if formal:
+        lines.append(f"- 任务 revision：{task.get('revision')}")
+    lines += ["", "## 摘要", "", summary.strip(), ""]
+    if formal or changed:
+        lines += ["## 改动文件", ""] + ([f"- {item}" for item in changed] or ["- （未列出改动文件）"]) + [""]
+    if formal or checks:
+        lines += ["## 检查结果" if formal else "## 验证", ""]
+        lines += ([f"- {item}" for item in checks] or ["- （未列出实际执行的检查）"]) + [""]
+    if formal or unverified:
+        lines += ["## 未验证项", ""] + ([f"- {item}" for item in unverified] or ["- 无"]) + [""]
+    if formal or evidence:
+        lines += ["## 证据", ""] + ([f"- {item}" for item in evidence] or ["- （未附证据）"]) + [""]
+    if formal or risk:
+        lines += ["## 剩余风险", "", risk or "无额外风险；未验证项见上。", ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_start_brief(
+    task: dict[str, Any], cwd: str, matched_root: str, reports_dir: str, mode: str,
+) -> str:
+    task_id = str(task.get("task_id"))
+    acceptance = acceptance_lines(task)
+    lines = [
+        f"任务：{task_id} · {task.get('status')} · {DELIVERY_LABELS[mode]}交付",
+        f"标题：{task.get('title')}",
+        f"执行者：{task.get('assigned_agent')} · revision {task.get('revision')}",
+    ]
+    if task.get("rework_note"):
+        lines += ["", "本轮返工要求：", str(task["rework_note"]).strip()]
+    lines += ["", "正文：", str(task.get("description") or "（任务未填写说明）").strip(), "", "验收："]
+    lines += [f"- {item}" for item in acceptance] if acceptance else ["- 未单独列出；按标题、正文与需要时查看的备注执行。"]
+    lines += ["", "必要路径：", f"- 工作目录：{cwd}"]
+    if task.get("project_id") == "":
+        lines.append("- 项目：无项目（不传 --project）")
+    else:
+        lines.append(f"- 项目：{task.get('project_id')}")
+        lines.append(f"- 匹配登记根：{matched_root or '（显式指定，未匹配到登记根）'}")
+    lines.append(f"- 报告目录：{os.path.join(reports_dir, task_id)}")
+    return "\n".join(lines)
+
+
+def _claim_error(exc: ClientError, task_id: str) -> ClientError:
+    code = exc.code
+    if code == "not_assignable":
+        return ClientError(code, f"{exc.message}；未写入。", "由被指派者执行并传 --agent <执行者>；不要代领或改派。")
+    if code == "already_claimed":
+        return ClientError(code, f"{exc.message}；未重复认领。", "由持有本次领取的会话继续；不要换 operation-id 重试或接管他人任务。")
+    if code == "invalid_state":
+        return ClientError(code, f"{exc.message}；未写入。", "待审查由用户验收；返工先看返工要求；其他状态由用户处理，不要绕过。")
+    if code == "version_conflict":
+        return ClientError(code, f"任务 {task_id} 的 revision 已变化，未认领。", f"先 show {task_id} 核对最新内容；仍由你执行时再 start {task_id}。")
+    if code == "scope_required":
+        return ClientError(code, f"任务 {task_id} 要求先声明修改范围，未认领。", f"先 scopes {task_id} --path <范围> --kind dir --register --yes，再 start {task_id}。")
+    if code == "scope_conflict":
+        detail = f" {exc.hint}" if exc.hint else ""
+        return ClientError(code, f"任务 {task_id} 的修改范围与其他进行中任务冲突，未认领。{detail}".rstrip(), "停止认领并由用户协调范围；不要释放或抢占他人范围。")
+    if code in ("approval_invalid", "instance_mismatch", "approval_mismatch", "workspace_mismatch", "approval_stale", "approval_unclaimed"):
+        return ClientError(code, f"任务 {task_id} 授权校验未通过，未认领：{exc.message}", "核对 --approval、--workspace 与任务 revision；失效授权需用户重新 approve。")
+    if code == "operation_reused":
+        return ClientError(code, "返工轮次不能复用上一轮的领取标识，未认领。", f"重新运行 start {task_id}，客户端会为新返工轮生成新的 operation-id。")
+    return exc
+
+
+def _finish_error(exc: ClientError, task_id: str) -> ClientError:
+    code = exc.code
+    if code == "version_conflict":
+        return ClientError(code, f"任务 {task_id} 的 revision 已变化，未回交。", f"先 show {task_id} 看最新状态与说明；仍进行中再由原执行者确认后重跑 finish，已待审查则不要重复回交。")
+    if code == "scope_violation":
+        detail = f" {exc.hint}" if exc.hint else ""
+        return ClientError(code, f"回交检测到修改范围之外的改动，未受理。{detail}".rstrip(), "停止并请用户确认范围；不要自行放行、改报告或覆盖他人内容。")
+    if code == "review_requires_results":
+        return ClientError(code, f"正式交付被 Hub 拒绝：检查项没有可验证的实际执行结果。", "用 --check \"命令 -> 实际结果\" 记录已运行项，未运行项写 --unverified。")
+    if code == "review_requires_checks":
+        return ClientError(code, "正式交付的授权范围缺少检查命令，回交未受理。", "由用户重新 approve 并在授权范围列出检查命令，再 start → finish。")
+    if code in ("approval_invalid", "instance_mismatch", "approval_mismatch", "workspace_mismatch", "approval_stale", "approval_unclaimed"):
+        return ClientError(code, f"任务 {task_id} 授权校验未通过，未回交：{exc.message}", "核对 --approval 与 --workspace；领取后任务若被外部更新或授权失效，需用户重新 approve。")
+    if code == "report_operation_conflict":
+        return ClientError(code, f"任务 {task_id} 的回交内容与已记录内容不同，拒绝覆盖：{exc.message}", "已有回交或待确认操作不可改摘要/报告；先 show 读回状态，返工由用户退回后重新 start → finish。")
+    if code == "invalid_evidence":
+        return ClientError(code, f"证据不可用：{exc.message}", "只提交 Hub 白名单内、真实存在的必要证据；不要复制凭据或密钥。")
+    return exc
+
+
+def start_task(
+    endpoint: Endpoint, task_id: str, cwd: str, project_id: str | None, agent: str,
+    approval_id: str = "", workspace: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """一次调用完成发现后的全部接单动作；只在用户明确交办后使用。"""
+    task_id = task_id.strip().upper()
+    cwd = os.path.abspath(cwd)
+    agent = (agent or "DSH").strip()
+    key = _state_key(endpoint, task_id, cwd, agent)
+    with _operation_lock(key, task_id):
+        detail = get_task(endpoint, task_id)
+        task = detail["task"]
+        project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, project_id)
+        mode = task_delivery_mode(task, project)
+        state = _load_work_state(key)
+        claim = state.get("claim") if isinstance(state.get("claim"), dict) else {}
+        status = str(task.get("status") or "")
+        assigned = str(task.get("assigned_agent") or "未指派")
+        if claim.get("operation_id") and status == "进行中" and assigned == agent and task.get("claim_operation_id") == claim["operation_id"]:
+            if claim.get("status") != "claimed":
+                claim["status"] = "claimed"
+                claim["claimed_revision"] = task.get("revision")
+                _save_work_state(key, state)
+            text = format_start_brief(task, cwd, matched_root, endpoint.reports_dir, mode)
+            if warnings:
+                text += "\n注意：" + "；".join(warnings)
+            meta = {
+                "ok": True, "endpoint": endpoint.url, "task_id": task_id, "status": status,
+                "revision": task.get("revision"), "agent": agent, "delivery_mode": mode,
+                "delivery_label": DELIVERY_LABELS[mode], "workspace": cwd,
+                "project": project.get("id"), "matched_root": matched_root,
+                "operation_id": claim["operation_id"], "idempotent": True, "warnings": warnings,
+            }
+            return text, meta
+        if status == "需返工":
+            state = {"version": 1, "instance_id": endpoint.instance_id, "task_id": task_id, "agent": agent, "cwd": normalize_path(cwd)}
+            claim = {}
+        elif status not in CLAIMABLE_STATUSES:
+            if status == "进行中":
+                raise ClientError("already_claimed", f"任务 {task_id} 已由 {assigned} 领取，未重复认领。", "由持有本次领取的会话继续；不要新开 operation-id、接管或重复 start。")
+            if status == "待审查":
+                raise ClientError("invalid_state", f"任务 {task_id} 已回交为待审查，无需重复 start。", "等待用户验收；只有用户退回返工后才重新 start。")
+            raise ClientError("invalid_state", f"任务 {task_id} 当前为「{status}」，不能 start，未写入。", "已完成/已取消/待体验/待核实由用户处理；不要绕过状态。")
+        if agent in ("未指派", "人工"):
+            raise ClientError("not_assignable", f"执行者「{agent}」不能认领任务 {task_id}，未写入。", "由真实执行 Agent 运行 start；不要用占位执行者认领。")
+        if assigned not in (agent, "未指派"):
+            raise ClientError("not_assignable", f"任务 {task_id} 已指派给「{assigned}」，当前执行者「{agent}」不能认领，未写入。", "由被指派者执行并传 --agent <执行者>；未指派任务可由任一启用执行者认领。")
+        reuse_claim = bool(claim.get("operation_id")) and claim.get("status") == "pending"
+        if reuse_claim:
+            if approval_id and approval_id.strip() != str(claim.get("approval_id") or ""):
+                raise ClientError("operation_in_progress", f"任务 {task_id} 上次 start 的授权参数尚待确认，不能更换。", f"用原参数重跑 start {task_id} 读回结果；或先 show {task_id} 确认未领取，再联系用户处理授权。")
+            op = str(claim["operation_id"])
+            expected = int(claim.get("expected_revision") if claim.get("expected_revision") is not None else task.get("revision"))
+            eff_approval = str(claim.get("approval_id") or "")
+            eff_workspace = str(claim.get("workspace") or (cwd if eff_approval else ""))
+        else:
+            op = _new_operation_id("claim", task_id)
+            expected = int(task.get("revision") or 0)
+            eff_approval = (approval_id or "").strip()
+            eff_workspace = (workspace or cwd) if eff_approval else (workspace or cwd)
+            state = {"version": 1, "instance_id": endpoint.instance_id, "task_id": task_id, "agent": agent, "cwd": normalize_path(cwd)}
+            claim = {
+                "operation_id": op, "expected_revision": expected, "approval_id": eff_approval,
+                "workspace": eff_workspace, "status": "pending", "task_revision": expected,
+            }
+            state["claim"] = claim
+            _save_work_state(key, state)
+        body = {
+            "expected_revision": expected, "agent": agent, "operation_id": op,
+            "approval_id": eff_approval, "workspace": eff_workspace,
+        }
+        try:
+            http_json(api_url(endpoint, f"/api/tasks/{urllib.parse.quote(task_id)}/claim"), "POST", body)
+        except ClientError as exc:
+            if exc.code in UNCERTAIN_NETWORK_CODES:
+                try:
+                    after = get_task(endpoint, task_id)["task"]
+                except ClientError as read_exc:
+                    raise ClientError("timeout_unconfirmed", f"领取结果未确认：{exc.message}；读回失败：{read_exc.message}", f"确认 Hub 可用后重跑同一 start {task_id}；会读回并复用 operation_id={op}，不要换新标识。") from None
+                if after.get("status") == "进行中" and after.get("assigned_agent") == agent and after.get("claim_operation_id") == op:
+                    claim["status"] = "claimed"
+                    claim["claimed_revision"] = after.get("revision")
+                    state["claim"] = claim
+                    _save_work_state(key, state)
+                    text = format_start_brief(after, cwd, matched_root, endpoint.reports_dir, mode)
+                    if warnings:
+                        text += "\n注意：" + "；".join(warnings)
+                    meta = {
+                        "ok": True, "endpoint": endpoint.url, "task_id": task_id, "status": "进行中",
+                        "revision": after.get("revision"), "agent": agent, "delivery_mode": mode,
+                        "delivery_label": DELIVERY_LABELS[mode], "workspace": cwd,
+                        "project": project.get("id"), "matched_root": matched_root,
+                        "operation_id": op, "recovered": True, "warnings": warnings,
+                    }
+                    return text, meta
+                if after.get("status") in CLAIMABLE_STATUSES:
+                    raise ClientError("timeout_unconfirmed", f"领取结果未确认：{exc.message}；读回仍为「{after.get('status')}」revision {after.get('revision')}。", f"服务恢复后重跑同一 start {task_id}；会复用 operation_id={op}，不会重复认领。") from None
+                if after.get("status") == "进行中":
+                    raise ClientError("already_claimed", f"任务 {task_id} 已由 {after.get('assigned_agent')} 领取，本次未重复写入。", "由持有领取的会话继续；不要接管。") from None
+                raise ClientError("invalid_state", f"领取结果未确认；读回状态为「{after.get('status')}」，不能继续。", f"先 show {task_id} 核对；待审查/已完成等状态由用户处理。") from None
+            if claim.get("operation_id") == op and state.get("claim"):
+                state.pop("claim", None)
+                _save_work_state(key, state)
+            raise _claim_error(exc, task_id) from None
+        try:
+            after = get_task(endpoint, task_id)["task"]
+        except ClientError as read_exc:
+            raise ClientError("timeout_unconfirmed", f"领取已提交，但状态复读失败：{read_exc.message}", f"服务恢复后重跑同一 start {task_id}；会读回并复用 operation_id={op}，不会重复认领。") from None
+        if after.get("status") != "进行中" or after.get("assigned_agent") != agent or after.get("claim_operation_id") != op:
+            raise ClientError("bad_response", f"领取请求已返回，但读回的任务不属于本次领取（operation_id={op}），未确认成功。", f"先 show {task_id} 核对；不要重复认领或接管。")
+        claim["status"] = "claimed"
+        claim["claimed_revision"] = after.get("revision")
+        state["claim"] = claim
+        _save_work_state(key, state)
+        text = format_start_brief(after, cwd, matched_root, endpoint.reports_dir, mode)
+        if warnings:
+            text += "\n注意：" + "；".join(warnings)
+        meta = {
+            "ok": True, "endpoint": endpoint.url, "task_id": task_id, "status": "进行中",
+            "revision": after.get("revision"), "agent": agent, "delivery_mode": task_delivery_mode(after, project),
+            "delivery_label": DELIVERY_LABELS[task_delivery_mode(after, project)], "workspace": cwd,
+            "project": project.get("id"), "matched_root": matched_root,
+            "operation_id": op, "warnings": warnings,
+        }
+        return text, meta
+
+
+def format_finish_success(task_id: str, status: str, report_path: str) -> str:
+    return f"任务：{task_id} · 状态：{status}\n报告：{report_path}"
+
+
+def finish_task(
+    endpoint: Endpoint, task_id: str, cwd: str, project_id: str | None, agent: str,
+    summary: str, changed_file: list[str], checks: list[str], unverified: list[str],
+    evidence: list[str], risk: str = "", approval_id: str = "", workspace: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """生成交付报告并一次调用完成回交；成功只返任务号、待审查状态和报告位置。"""
+    task_id = task_id.strip().upper()
+    cwd = os.path.abspath(cwd)
+    agent = (agent or "DSH").strip()
+    summary = (summary or "").strip()
+    if not summary:
+        raise ClientError("invalid_summary", "finish 需要非空的 --summary。", "写一句实际完成了什么；未运行项放 --unverified。")
+    if len(summary) > 4000:
+        raise ClientError("invalid_summary", "完成摘要不能超过 4000 字符。", "压缩成简短摘要，详细内容留在报告附件。")
+    summary = summary
+    changed = [str(item).strip() for item in changed_file if str(item).strip()]
+    checks = [str(item).strip() for item in checks if str(item).strip()]
+    unverified = [str(item).strip() for item in unverified if str(item).strip()]
+    risk = (risk or "").strip()
+    evidence_paths: list[str] = []
+    for item in evidence:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        path = raw if os.path.isabs(raw) else os.path.join(cwd, raw)
+        if not os.path.exists(path):
+            raise ClientError("invalid_evidence", f"证据路径不存在：{raw}", "只附真实存在且 Hub 可读的必要文件；不需要附件时省略 --evidence。")
+        evidence_paths.append(path)
+    evidence = evidence_paths
+    key = _state_key(endpoint, task_id, cwd, agent)
+    with _operation_lock(key, task_id):
+        detail = get_task(endpoint, task_id)
+        task = detail["task"]
+        project, matched_root, warnings = resolve_task_project(endpoint, task, cwd, project_id)
+        mode = task_delivery_mode(task, project)
+        state = _load_work_state(key)
+        report_state = state.get("report") if isinstance(state.get("report"), dict) else {}
+        fingerprint = _finish_fingerprint(mode, summary, changed, checks, unverified, evidence, risk)
+        status = str(task.get("status") or "")
+        if status == "待审查":
+            if report_state.get("operation_id") and task.get("report_operation_id") == report_state.get("operation_id"):
+                if report_state.get("fingerprint") != fingerprint:
+                    raise ClientError("already_finished", f"任务 {task_id} 已回交为待审查，不接受不同的交付内容。", "当前交付已受理；变更须由用户退回返工后重新 start → finish。")
+                report_path = str(task.get("report_path") or report_state.get("path") or "")
+                meta = {
+                    "ok": True, "endpoint": endpoint.url, "task_id": task_id, "status": status,
+                    "revision": task.get("revision"), "report_path": report_path,
+                    "delivery_mode": mode, "delivery_label": DELIVERY_LABELS[mode],
+                    "operation_id": report_state["operation_id"], "idempotent": True,
+                }
+                return format_finish_success(task_id, status, report_path), meta
+            raise ClientError("already_finished", f"任务 {task_id} 已处于待审查，未重复回交。", "等待用户审查；返工须由用户退回后重新 start → finish。")
+        if status == "需返工":
+            raise ClientError("invalid_state", f"任务 {task_id} 当前为「需返工」，尚未重新领取。", f"先 start {task_id} 读取本轮返工要求，工作实际完成后才 finish。")
+        if status in CLAIMABLE_STATUSES:
+            raise ClientError("invalid_state", f"任务 {task_id} 当前为「{status}」，尚未由 start 领取。", f"先运行 start {task_id} 开始工作；不要直接回交。")
+        if status in CLOSED_STATUSES:
+            raise ClientError("invalid_state", f"任务 {task_id} 为「{status}」，不能回交。", "已结束任务不可覆盖；如需继续由用户新建或恢复任务。")
+        if status != "进行中":
+            raise ClientError("invalid_state", f"任务 {task_id} 当前为「{status}」，finish 只回交进行中的任务。", "等待用户处理；阻塞等情况用旧 report --status 阻塞，不要标已完成。")
+        assigned = str(task.get("assigned_agent") or "")
+        if assigned != agent:
+            raise ClientError("not_assignable", f"任务 {task_id} 的当前执行者是「{assigned or '未指派'}」，{agent} 不能 finish，未写入。", "由实际领取者本人回交；其他 Agent 不要代交或重新认领。")
+        stale_claim = (state.get("claim") or {}).get("operation_id")
+        if stale_claim and task.get("claim_operation_id") != stale_claim:
+            raise ClientError("already_claimed", f"任务 {task_id} 的领取已变化，与本地 start 记录不一致，未回交。", f"先 show {task_id} 核对；不要覆盖新的领取或他人工作。")
+        for item in checks:
+            if not check_has_result(item):
+                raise ClientError("invalid_check_result", f"检查项没有可核实的实际执行结果：{item}", "未运行/跳过/只有命令的项不能当作通过；移到 --unverified，--check 只写「命令 -> 实际结果」。")
+        if mode == "standard" and not any(check_has_result(item) for item in checks):
+            raise ClientError("review_requires_results", f"任务 {task_id} 是正式交付，至少需要一条实际执行的检查结果。", "补写 --check \"命令 -> 实际结果\"；确实未运行的测试写到 --unverified，不能标为通过。")
+        state_claim = state.get("claim") if isinstance(state.get("claim"), dict) else {}
+        reuse_report = bool(report_state.get("operation_id")) and report_state.get("status") == "pending" and report_state.get("claim_operation_id") == (task.get("claim_operation_id") or "")
+        if reuse_report:
+            if report_state.get("fingerprint") != fingerprint:
+                raise ClientError("report_operation_conflict", f"任务 {task_id} 上次 finish 尚待确认，不能更改摘要、改动文件、检查或证据。", f"用原参数原样重跑同一 finish {task_id}；会复用 operation_id 并先读回，不会重复写入。若任务已变化先 show。")
+            op = str(report_state["operation_id"])
+            path = str(report_state["path"])
+            expected_revision = int(report_state.get("expected_revision"))
+            eff_approval = str(report_state.get("approval_id") or "")
+            eff_workspace = str(report_state.get("workspace") or "")
+            if approval_id and approval_id.strip() != eff_approval:
+                raise ClientError("report_operation_conflict", f"任务 {task_id} 上次 finish 的授权参数尚待确认，不能更换。", f"用原参数重跑 finish {task_id} 先读回；或 show {task_id} 确认是否已受理。")
+        else:
+            if approval_id.strip():
+                eff_approval = approval_id.strip()
+                eff_workspace = workspace or str(state_claim.get("workspace") or cwd)
+            elif not approval_id and not state_claim.get("approval_id"):
+                eff_approval = ""
+                eff_workspace = ""
+            else:
+                eff_approval = str(state_claim.get("approval_id") or "")
+                eff_workspace = str(workspace or state_claim.get("workspace") or cwd) if eff_approval else ""
+            op = _new_operation_id("finish", task_id)
+            path = default_report_path(endpoint.reports_dir, task_id, op)
+            expected_revision = int(task.get("revision") or 0)
+            report_state = {
+                "operation_id": op, "path": path, "status": "pending",
+                "claim_operation_id": str(task.get("claim_operation_id") or ""),
+                "expected_revision": expected_revision, "approval_id": eff_approval,
+                "workspace": eff_workspace, "summary": summary, "fingerprint": fingerprint,
+            }
+            state.setdefault("version", 1)
+            state.setdefault("instance_id", endpoint.instance_id)
+            state["task_id"] = task_id
+            state["agent"] = agent
+            state["cwd"] = normalize_path(cwd)
+            state["report"] = report_state
+            _save_work_state(key, state)
+        content = build_finish_report_markdown(task, mode, op, summary, changed, checks, evidence, unverified, risk)
+        try:
+            _write_report_once(path, content)
+        except ClientError as exc:
+            if exc.code == "report_operation_conflict":
+                raise ClientError(exc.code, exc.message, "复用上次 finish 的原参数读回结果；不要修改已写入的报告或另换标识覆盖。") from None
+            raise
+        body = {
+            "operation_id": op, "expected_revision": expected_revision, "summary": summary,
+            "report_path": path, "evidence": evidence, "checks": checks, "status": "待审查",
+            "note": "", "approval_id": eff_approval, "workspace": eff_workspace,
+        }
+        try:
+            http_json(api_url(endpoint, f"/api/tasks/{urllib.parse.quote(task_id)}/report"), "POST", body)
+        except ClientError as exc:
+            if exc.code in UNCERTAIN_NETWORK_CODES:
+                try:
+                    after = get_task(endpoint, task_id)["task"]
+                except ClientError as read_exc:
+                    raise ClientError("timeout_unconfirmed", f"回交结果未确认：{exc.message}；读回失败：{read_exc.message}", f"服务恢复后原样重跑同一 finish {task_id}；会复用 operation_id 并先读回，不要改摘要或另换标识。") from None
+                if after.get("status") == "待审查" and after.get("report_operation_id") == op:
+                    report_state["status"] = "submitted"
+                    state["report"] = report_state
+                    _save_work_state(key, state)
+                    report_path = str(after.get("report_path") or path)
+                    meta = {
+                        "ok": True, "endpoint": endpoint.url, "task_id": task_id, "status": "待审查",
+                        "revision": after.get("revision"), "report_path": report_path,
+                        "delivery_mode": mode, "delivery_label": DELIVERY_LABELS[mode],
+                        "operation_id": op, "recovered": True,
+                    }
+                    return format_finish_success(task_id, "待审查", report_path), meta
+                if after.get("status") == "进行中" and str(after.get("revision")) == str(expected_revision):
+                    raise ClientError("timeout_unconfirmed", f"回交结果未确认：{exc.message}；任务仍为进行中。", f"服务恢复后原样重跑同一 finish {task_id}；会复用 operation_id，不要改摘要或另换标识。") from None
+                if after.get("status") == "待审查":
+                    raise ClientError("already_finished", f"任务 {task_id} 已由其他回交待审查，本次不再写入。", f"先 show {task_id} 核对报告；不要覆盖已受理内容。") from None
+                raise ClientError("timeout_unconfirmed", f"回交结果未确认：{exc.message}；读回状态为「{after.get('status')}」revision {after.get('revision')}。", f"先 show {task_id} 核对；不要盲重试或覆盖，必要时请用户处理。") from None
+            if (state.get("report") or {}).get("operation_id") == op and exc.code != "report_operation_conflict":
+                state.pop("report", None)
+                _save_work_state(key, state)
+            raise _finish_error(exc, task_id) from None
+        try:
+            after = get_task(endpoint, task_id)["task"]
+        except ClientError as read_exc:
+            raise ClientError("timeout_unconfirmed", f"回交请求已返回，但状态复读失败：{read_exc.message}", f"不要更改摘要；服务恢复后重跑同一 finish {task_id}，会先读回确认，不重复写入。") from None
+        stored_path = str(after.get("report_path") or "")
+        if after.get("status") != "待审查" or after.get("report_operation_id") != op or not stored_path:
+            raise ClientError("bad_response", f"回交请求已返回，但读回未确认 {task_id} 待审查或报告归属。", f"先 show {task_id} 核对状态与报告；不要换 operation-id 重复回交。")
+        report_state["status"] = "submitted"
+        state["report"] = report_state
+        _save_work_state(key, state)
+        meta = {
+            "ok": True, "endpoint": endpoint.url, "task_id": task_id, "status": after.get("status"),
+            "revision": after.get("revision"), "report_path": stored_path,
+            "delivery_mode": mode, "delivery_label": DELIVERY_LABELS[mode],
+            "operation_id": op,
+        }
+        return format_finish_success(task_id, str(after.get("status")), stored_path), meta
+
+
 # ---------------------------------------------------------------- CLI
 
 
@@ -1045,6 +1588,28 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--unarchive", action="store_true")
     archive.add_argument("--yes", action="store_true")
 
+    start = sub.add_parser("start", help="一次完成定位、核对与条件认领，返回任务简报（仅在用户明确交办执行后使用）")
+    start.add_argument("task_id")
+    start.add_argument("--cwd", default=None)
+    start.add_argument("--project", dest="project_id")
+    start.add_argument("--agent", default="DSH", help="执行者，默认 DSH；卡片指派给其他执行者时传对应 ID")
+    start.add_argument("--approval", default="", help="显式授权流程的 approval_id（普通任务不需要）")
+    start.add_argument("--workspace", default="", help="授权绑定的工作目录")
+
+    finish = sub.add_parser("finish", help="自动生成交付报告、条件回交并复读；正式任务要求实际检查结果")
+    finish.add_argument("task_id")
+    finish.add_argument("--summary", required=True, help="实际完成的简短摘要")
+    finish.add_argument("--cwd", default=None)
+    finish.add_argument("--project", dest="project_id")
+    finish.add_argument("--agent", default="DSH", help="实际领取者，默认 DSH")
+    finish.add_argument("--changed-file", action="append", default=[])
+    finish.add_argument("--check", action="append", default=[], help="已实际执行的检查，如 \"pytest -q -> 12 passed\"")
+    finish.add_argument("--unverified", action="append", default=[], help="未运行/未验证项，不当作通过")
+    finish.add_argument("--risk", default="", help="剩余风险（可选）")
+    finish.add_argument("--evidence", action="append", default=[], help="必要证据文件（可选，可重复）")
+    finish.add_argument("--approval", default="", help="显式授权流程的 approval_id")
+    finish.add_argument("--workspace", default="", help="授权绑定的工作目录")
+
     claim = sub.add_parser("claim", help="条件领取（需要 --yes）")
     claim.add_argument("task_id")
     claim.add_argument("--cwd", default=None)
@@ -1185,6 +1750,21 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any] | str, int]:
         text = archive_task(endpoint, args.task_id, cwd, args.project_id, not args.unarchive, args.yes)
         return text, EXIT_OK
 
+    if args.command == "start":
+        text, meta = start_task(
+            endpoint, args.task_id, cwd, args.project_id, args.agent,
+            args.approval, args.workspace,
+        )
+        return (meta if args.json else text), EXIT_OK
+
+    if args.command == "finish":
+        text, meta = finish_task(
+            endpoint, args.task_id, cwd, args.project_id, args.agent,
+            args.summary, args.changed_file, args.check, args.unverified,
+            args.evidence, args.risk, args.approval, args.workspace,
+        )
+        return (meta if args.json else text), EXIT_OK
+
     if args.command == "scopes":
         return scopes_command(endpoint, args), EXIT_OK
 
@@ -1256,12 +1836,16 @@ def _exit_code(exc: ClientError) -> int:
         "version_conflict", "already_claimed", "not_assignable", "invalid_state",
         "ambiguous_project", "no_match", "repo_outside", "cross_project",
         "multi_instance", "unknown_project", "handoff_conflict",
+        "operation_in_progress", "already_finished",
+        "scope_required", "scope_conflict",
     ):
         return EXIT_CONFLICT
     if exc.code in ("unreachable", "timeout", "redirect_blocked", "remote_endpoint"):
         return EXIT_NETWORK
     if exc.code in ("version_too_old", "incompatible"):
         return EXIT_VERSION
+    if exc.code == "timeout_unconfirmed":
+        return EXIT_NETWORK
     return EXIT_ERROR
 
 

@@ -287,6 +287,13 @@ Copy-Item config\projects.example.json config\projects.json
 - 任务列表、详情、筛选和新建/编辑下拉都会显示注册表名称；停用项不再用于新建或改派，但历史任务仍可读、可筛选，仍可保存其他字段（负责人保持不变）。
 - 配置在 `config/projects.json` 的 `agents` 数组；缺省时自动使用内置名单。`GET/POST /api/agents`、`PATCH /api/agents/{id}` 提供同样的能力，写接口需要 `X-ProjectHub: 1`。
 
+### 4.8 Agent 协作轻量化：start → 实际工作 → finish
+
+- 任务创建支持可选交付模式：`POST /api/tasks` 传 `review_tier` 为 `lightweight`（轻量）或 `standard`（正式），也接受 `delivery_mode` 别名（`formal` / `正式` / `轻量`）。省略时沿用旧行为，继续继承项目默认；旧任务不被改写。`PATCH /api/tasks/{id}` 同样支持并保留 `expected_revision` 条件校验；`GET /api/tasks/{id}` 增加解析后的 `delivery_mode` / `delivery_label`，项目接口返回 `review_tier`。网页新建任务弹层提供“轻量 / 正式”选择并默认跟随当前项目的设置，详情展示实际模式。
+- **轻量**用于小型修复、文案、美术微调：报告为“交付摘要”，只需简短摘要与必要验证。**正式**用于复杂开发、关键逻辑、发布验收：报告为“交付报告”，包含摘要、改动文件、检查结果、未验证项、证据与剩余风险，且至少一条 `--check` 必须是实际执行结果。两种模式都复用原 `review_tier`、范围、授权、项目隔离和并发保护，没有新增工作流配置系统。
+- `projecthub_client.py` 新增 `start <任务号>`：一次完成端点发现/兼容检查、项目目录匹配、执行者核对、状态/revision/范围/授权校验、条件认领并读回，输出精简任务简报。`finish <任务号> --summary ...` 自动生成报告、保存并复用幂等 operation ID、条件回交并复读为「待审查」，成功只输出任务号、状态与报告路径。只回交待审查，绝不自动标已完成；未运行的测试只能写 `--unverified`，不能当作通过。
+- 新版客户端的幂等记录在用户级端点目录旁 `client-state`，按实例/任务/实际目录/执行者隔离并用进程锁串行化；响应丢失会先读回，未确认时原样重跑复用既有 ID。`claim`、`report`、`approve`、`scopes` 等旧 CLI/API、手动操作、跨平台路径与同卡返工历史全部保留。
+
 ## 5. AI-HANDOFF 适配方式
 
 ProjectHub 不新建一套交接系统，只做适配。
@@ -472,7 +479,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-dist.ps1
 
 输出 `dist\ProjectHub-<版本>-win.zip`，包内同时生成 `DIST_MANIFEST.txt`（文件清单与 SHA-256）。
 
-当前 1.5.5 正式包：`dist\ProjectHub-1.5.5-win.zip`（36 个条目，含 `LICENSE`）。最终字节数与 SHA-256 以 GitHub Release 页和交付报告为准；包内 `DIST_MANIFEST.txt` 列出 35 个文件的哈希与大小，可逐项复核。旧 1.5.4 包保留为 `ProjectHub-1.5.4-win-pre-0018.zip`，rc1 保留为 `ProjectHub-1.5.4-win-rc1.zip`。分发清单只包含通用代码、页面、启动/停止/快捷方式/备份脚本、示例配置、README、MIT `LICENSE`、测试，以及 `dsh-skill\projecthub`（DSH skill 及其安装脚本），**不包含**：
+当前 1.6.0 正式包：`dist\ProjectHub-1.6.0-win.zip`（40 个条目，含 `LICENSE` 与 `DIST_MANIFEST.txt`）。最终字节数与 SHA-256 以 GitHub Release 页和交付报告为准；包内 `DIST_MANIFEST.txt` 列出 39 个文件的哈希与大小，可逐项复核。旧 1.5.5 包保留为 `ProjectHub-1.5.5-win.zip`；更早的 1.5.4 包保留为 `ProjectHub-1.5.4-win-pre-0018.zip`，rc1 保留为 `ProjectHub-1.5.4-win-rc1.zip`。分发清单只包含通用代码、页面、启动/停止/快捷方式/备份脚本、示例配置、README、MIT `LICENSE`、测试，以及 `dsh-skill\projecthub`（DSH skill、主 `SKILL.md`、按需 `APPENDIX.md`、安装脚本与测试），**不包含**：
 
 - 本机 `config\projects.json`
 - `data\`、`logs\`、`backups\`、`dist\`
@@ -495,10 +502,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-dist.ps1
 
 `dsh-skill\projecthub\` 是给 DeepSeek Harness 用的通用 skill，不绑定具体项目路径：
 
-- `SKILL.md`：会话内按需读取/预览/领取/回交的自然语言契约。
-- `scripts\projecthub_client.py`：仅标准库的客户端（发现端点、按 cwd + Git top 匹配项目、预览/领取/回交）。
+- `SKILL.md`：短主 Skill，明确只读、显式交办后的 `start`、实际完成后的 `finish` 与冲突处理；日常只加载这一份。
+- `APPENDIX.md`：按需阅读的附录，收纳复杂参数、旧接口兼容、建卡规则、错误处理与返工编辑。
+- `scripts\projecthub_client.py`：仅标准库的客户端（发现端点、按 cwd + Git top 匹配项目、只读预览；新版一次 start/finish 及保留的旧 claim/report 接口）。
 - `scripts\install.ps1` / `uninstall.ps1`：安装到 `%USERPROFILE%\.dsh\skills\projecthub`（可用 `-Dest` 指定其他 skill 根）；卸载只删这个目录。
-- `tests\test_projecthub_client.py`：发现、路径匹配、条件写入与错误分支的单元测试。
+- `tests\test_projecthub_client.py` / `tests\test_lightweight_flow.py`：旧接口与新版交付流的假 Hub 单元测试。
+- `tests\e2e_delivery.py`：隔离真实 Hub 的 start→工作→finish、幂等、并发、不可达、两种模式、授权、范围与返工验收。
 
 安装（在解压目录执行一次）：
 
@@ -561,6 +570,6 @@ ProjectHub 自有代码与脚本以 **MIT License** 发布，许可证全文见�
 
 - 源码仓库：<https://github.com/ZEROYEANYI/AIProjectHub>
 - 发布页：<https://github.com/ZEROYEANYI/AIProjectHub/releases>
-- 正式包：`ProjectHub-1.5.5-win.zip`
+- 正式包：`ProjectHub-1.6.0-win.zip`
 
 分发包只包含 ProjectHub 自有代码、页面、脚本、示例配置、测试和 DSH Skill，不包含本机 `config/projects.json`、数据库、日志、备份、历史报告、凭据或本机绝对路径。第三方运行时（Python、Git、Windows PowerShell）不随包分发，仍按其自身许可证使用。

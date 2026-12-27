@@ -1280,7 +1280,7 @@ class HttpTests(BaseCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["app"], "ProjectHub")
-        self.assertEqual(body["version"], "1.5.5")
+        self.assertEqual(body["version"], "1.6.0")
         self.assertTrue(body["instance_id"])
         self.assertEqual(body["root_dir"], os.path.abspath(self.fx.root))
         self.assertEqual(body["config"], os.path.abspath(os.path.join(self.fx.root, "config", "projects.json")))
@@ -2420,6 +2420,128 @@ class SecurityTests(unittest.TestCase):
                         self.assertNotIn("subprocess.Popen", text.replace(body, ""))
                     self.assertNotIn("os.system", text)
                     self.assertNotIn("urllib.request", text)
+
+
+class DeliveryModeTests(BaseCase):
+    """轻量/正式交付：复用 review_tier，新单可选，旧单继续继承项目默认。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fx.config["projects"][1]["review_tier"] = "standard"
+        self.fx.write_config(self.fx.config)
+        self.app = self.fx.app()
+        self.httpd = make_server("127.0.0.1", 0, self.fx.root)
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.write_headers = {"X-ProjectHub": "1"}
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        super().tearDown()
+
+    def _create(self, project_id: str, title: str, **extra):
+        body = {"project_id": project_id, "title": title}
+        body.update(extra)
+        return self.json_call("/api/tasks", "POST", body, self.write_headers)
+
+    def test_create_accepts_optional_modes_and_legacy_inherits_project_default(self) -> None:
+        status, legacy = self._create("beta", "旧行为：继承项目正式默认")
+        self.assertEqual(status, 201, legacy)
+        task = legacy["task"]
+        self.assertIsNone(task["review_tier"])
+        self.assertEqual(task["delivery_mode"], "standard")
+        self.assertEqual(task["delivery_label"], "正式")
+
+        status, light = self._create("beta", "轻量小修", review_tier="lightweight")
+        self.assertEqual(status, 201, light)
+        self.assertEqual(light["task"]["review_tier"], "lightweight")
+        self.assertEqual(light["task"]["delivery_mode"], "lightweight")
+        self.assertEqual(light["task"]["delivery_label"], "轻量")
+
+        for raw in ("formal", "正式"):
+            with self.subTest(mode=raw):
+                status, formal = self._create("alpha", "正式交付 " + raw, delivery_mode=raw)
+                self.assertEqual(status, 201, formal)
+                self.assertEqual(formal["task"]["review_tier"], "standard")
+                self.assertEqual(formal["task"]["delivery_mode"], "standard")
+                self.assertEqual(formal["task"]["delivery_label"], "正式")
+
+        status, invalid = self._create("alpha", "非法模式", review_tier="复杂工作流")
+        self.assertEqual(status, 400, invalid)
+        self.assertEqual(invalid["error"]["code"], "invalid_review_tier")
+
+        status, projects = self.json_call("/api/projects")
+        self.assertEqual(status, 200)
+        by_id = {item["id"]: item for item in projects["projects"]}
+        self.assertEqual(by_id["beta"]["review_tier"], "standard")
+        self.assertEqual(by_id["alpha"]["review_tier"], "lightweight")
+
+    def test_patch_delivery_mode_keeps_revision_conditional(self) -> None:
+        status, created = self._create("alpha", "改交付模式")
+        self.assertEqual(status, 201)
+        task = created["task"]
+        status, patched = self.json_call(
+            f"/api/tasks/{task['task_id']}", "PATCH",
+            {"delivery_mode": "正式", "expected_revision": task["revision"]}, self.write_headers,
+        )
+        self.assertEqual(status, 200, patched)
+        self.assertEqual(patched["task"]["review_tier"], "standard")
+        self.assertEqual(patched["task"]["delivery_mode"], "standard")
+        status, stale = self.json_call(
+            f"/api/tasks/{task['task_id']}", "PATCH",
+            {"delivery_mode": "lightweight", "expected_revision": task["revision"]}, self.write_headers,
+        )
+        self.assertEqual(status, 409, stale)
+        status, latest = self.json_call(f"/api/tasks/{task['task_id']}")
+        self.assertEqual(latest["task"]["review_tier"], "standard")
+
+    def test_formal_delivery_enforcement_and_lightweight_override(self) -> None:
+        report = os.path.join(self.fx.root, "delivery-report.md")
+        _write(report, "# 交付\n")
+        formal = self.app.tasks.create(project_id="alpha", title="正式关键逻辑", review_tier="正式")
+        claimed, _ = self.app.tasks.claim(formal["task_id"], formal["revision"], "claim-formal")
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.report(claimed["task_id"], "rep-formal-0", claimed["revision"], "先写代码", report)
+        self.assertEqual(ctx.exception.code, "review_requires_results")
+        reported, _ = self.app.tasks.report(
+            claimed["task_id"], "rep-formal-1", claimed["revision"], "已实现并测试", report,
+            checks=["pytest -q -> 8 passed"], evidence=[],
+        )
+        self.assertEqual(reported["status"], "待审查")
+        self.assertEqual(reported["delivery_mode"], "standard")
+
+        lightweight = self.app.tasks.create(project_id="beta", title="正式项目里的轻量文案", review_tier="轻量")
+        claimed, _ = self.app.tasks.claim(lightweight["task_id"], lightweight["revision"], "claim-light")
+        reported, _ = self.app.tasks.report(
+            claimed["task_id"], "rep-light-1", claimed["revision"], "文案已更新", report,
+            project_review_tier="standard",
+        )
+        self.assertEqual(reported["status"], "待审查")
+        self.assertEqual(reported["delivery_mode"], "lightweight")
+
+        legacy = self.app.tasks.create(project_id="beta", title="旧任务仍继承正式")
+        self.assertIsNone(legacy["review_tier"])
+        self.assertEqual(legacy["delivery_mode"], "standard")
+        claimed, _ = self.app.tasks.claim(legacy["task_id"], legacy["revision"], "claim-legacy")
+        with self.assertRaises(TaskError) as ctx:
+            self.app.tasks.report(
+                claimed["task_id"], "rep-legacy-0", claimed["revision"], "旧任务只有摘要", report,
+                project_review_tier="standard",
+            )
+        self.assertEqual(ctx.exception.code, "review_requires_results")
+
+    def test_creation_ui_exposes_two_delivery_modes_and_detail_label(self) -> None:
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        for token in ('id="form-delivery"', 'value="lightweight"', 'value="standard"', "轻量", "正式"):
+            self.assertIn(token, html)
+        for token in ("deliveryLabel", "syncDeliveryDefault", "review_tier: document.getElementById(\"form-delivery\").value", "form-delivery", "交付模式"):
+            self.assertIn(token, app)
 
 
 if __name__ == "__main__":

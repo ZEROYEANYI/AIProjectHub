@@ -56,6 +56,12 @@ class FakeHub:
         self.operations: dict[str, str] = {}
         self.claims = 0
         self.reports = 0
+        self.claim_bodies: list[dict] = []
+        self.report_bodies: list[dict] = []
+        self.drop_claim_response = False
+        self.drop_report_response = False
+        self.abort_claim_before_write = False
+        self.abort_report_before_write = False
         self.last_report_body: dict = {}
 
     @property
@@ -122,17 +128,24 @@ def _handler(hub: FakeHub):
             if task is None:
                 return self._error(404, "not_found", "任务不存在")
             if action == "claim":
+                if hub.abort_claim_before_write:
+                    hub.abort_claim_before_write = False
+                    return None
                 if (
                     task["status"] == "进行中"
                     and task["assigned_agent"] == body.get("agent")
                     and task.get("claim_operation_id") == body.get("operation_id")
                 ):
                     return self._json(200, {"ok": True, "task": task, "duplicate": True})
+                if task["status"] == "需返工" and task.get("claim_operation_id") == body.get("operation_id"):
+                    return self._error(409, "operation_reused", "本轮返工必须使用新的 operation_id")
                 if task["status"] == "进行中" and task["assigned_agent"] == body.get("agent"):
                     return self._error(409, "already_claimed", f"任务已由 {task['assigned_agent']} 领取")
+                if task["status"] == "进行中":
+                    return self._error(409, "already_claimed", f"任务已被 {task['assigned_agent']} 领取")
                 if body.get("expected_revision") != task["revision"] or hub.force_conflict:
                     return self._error(409, "version_conflict", "任务已被其他客户端更新")
-                if task["status"] not in {"待规划", "待执行", "阻塞"}:
+                if task["status"] not in {"待规划", "待执行", "需返工", "阻塞"}:
                     return self._error(409, "invalid_state", "当前状态不能领取")
                 if body.get("agent") in {"未指派", "人工"} or task["assigned_agent"] not in {body.get("agent"), "未指派"}:
                     return self._error(
@@ -146,23 +159,45 @@ def _handler(hub: FakeHub):
                     revision=task["revision"] + 1,
                 )
                 hub.claims += 1
+                hub.claim_bodies.append(dict(body))
+                if hub.drop_claim_response:
+                    hub.drop_claim_response = False
+                    return None
                 return self._json(200, {"ok": True, "task": task, "duplicate": False})
+            operation_id = body.get("operation_id")
+            if hub.abort_report_before_write:
+                hub.abort_report_before_write = False
+                return None
+            if task.get("report_operation_id") == operation_id:
+                if task.get("report_summary") != body.get("summary") or task.get("report_path") != body.get("report_path"):
+                    return self._error(409, "report_operation_conflict", "同一 operation_id 的回交内容不同")
+                return self._json(200, {"ok": True, "task": task, "duplicate": True})
             if body.get("expected_revision") != task["revision"] or hub.force_conflict:
                 return self._error(409, "version_conflict", "任务已被其他客户端更新")
-            operation_id = body.get("operation_id")
-            if hub.operations.get(operation_id) == task_id:
-                return self._json(200, {"ok": True, "task": task, "duplicate": True})
+            if task.get("status") in {"已完成", "已取消"}:
+                return self._error(409, "invalid_state", "当前状态不能回交")
             if not os.path.exists(body.get("report_path") or ""):
                 return self._error(400, "invalid_report", "报告文件不存在")
+            project = next((item for item in hub.projects if item.get("id") == task.get("project_id")), {})
+            tier = task.get("delivery_mode") or task.get("review_tier") or project.get("review_tier") or "lightweight"
+            checks = body.get("checks") or []
+            if tier == "standard" and not any(pc.check_has_result(item) for item in checks):
+                return self._error(400, "review_requires_results", "标准审查要求提交实际执行结果")
             hub.operations[operation_id] = task_id
             hub.last_report_body = dict(body)
+            hub.report_bodies.append(dict(body))
             task.update(
                 status=body.get("status", "待审查"),
                 revision=task["revision"] + 1,
                 report_path=body["report_path"],
+                report_operation_id=operation_id,
+                report_summary=body.get("summary", ""),
                 notes=(task.get("notes") or "") + "\n" + body.get("summary", ""),
             )
             hub.reports += 1
+            if hub.drop_report_response:
+                hub.drop_report_response = False
+                return None
             return self._json(200, {"ok": True, "task": task, "duplicate": False})
 
     return Handler

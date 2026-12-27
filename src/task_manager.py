@@ -25,6 +25,28 @@ CLAIMABLE_STATUSES = {"待规划", "待执行", "需返工", "阻塞"}
 REPORT_STATUSES = {"待审查", "阻塞"}
 REPORT_CLOSED_STATUSES = {"已完成", "已取消"}
 REVIEW_TIERS = {"lightweight", "standard"}
+DELIVERY_LABELS = {"lightweight": "轻量", "standard": "正式"}
+REVIEW_TIER_ALIASES = {
+    "lightweight": "lightweight", "轻量": "lightweight",
+    "standard": "standard", "formal": "standard", "正式": "standard",
+}
+
+
+def normalize_review_tier(value: Any) -> str | None:
+    """把可选的交付模式归一为既有 review_tier；空值表示继承项目默认。"""
+    if value is None or str(value).strip() == "":
+        return None
+    raw = str(value).strip()
+    tier = REVIEW_TIER_ALIASES.get(raw) or REVIEW_TIER_ALIASES.get(raw.lower())
+    if tier is None:
+        raise TaskError("invalid_review_tier", "交付模式只能是 lightweight（轻量）或 standard（正式）")
+    return tier
+
+
+def effective_delivery_mode(task: dict[str, Any], project_tier: str = "lightweight") -> str:
+    """新任务可用自身设置覆盖；旧任务 review_tier 为空时继续继承项目默认。"""
+    tier = str(task.get("review_tier") or project_tier or "lightweight")
+    return tier if tier in REVIEW_TIERS else "lightweight"
 
 EDITABLE_FIELDS = {
     "title", "description", "priority", "status", "assigned_agent",
@@ -58,7 +80,16 @@ class TaskManager:
             sql += " AND deleted_at IS NULL"
         with self.db.connect() as conn:
             row = conn.execute(sql, (task_id.upper(),)).fetchone()
-        return dict(row) if row else None
+        return self._view(row) if row else None
+
+    def _view(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        """读取时附带解析后的交付模式，不新增数据库字段或配置。"""
+        task = dict(row)
+        project = self.pm.get(str(task.get("project_id") or ""))
+        tier = effective_delivery_mode(task, str((project or {}).get("review_tier") or "lightweight"))
+        task["delivery_mode"] = tier
+        task["delivery_label"] = DELIVERY_LABELS[tier]
+        return task
 
     def get_by_source(self, source_handoff: str, include_deleted: bool = False) -> dict[str, Any] | None:
         sql = "SELECT * FROM tasks WHERE source_handoff = ?"
@@ -120,7 +151,7 @@ class TaskManager:
         params.extend([max(1, min(limit, 2000)), max(0, offset)])
         with self.db.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [dict(row) for row in rows]
+        return [self._view(row) for row in rows]
 
     def stats(self) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -177,6 +208,7 @@ class TaskManager:
         assigned_agent: str = "未指派",
         status_source: str = "manual",
         scope_policy: str = "legacy",
+        review_tier: str | None = None,
     ) -> dict[str, str]:
         """只校验建单输入，不写项目或任务；供自动登记前预检。"""
         title = (title or "").strip()
@@ -199,6 +231,7 @@ class TaskManager:
             "assigned_agent": assigned_agent,
             "status_source": status_source,
             "scope_policy": scope_policy,
+            "review_tier": normalize_review_tier(review_tier),
         }
 
     def create(
@@ -217,6 +250,7 @@ class TaskManager:
         allow_unknown_project: bool = False,
         code_prefix: str | None = None,
         scope_policy: str = "legacy",
+        review_tier: str | None = None,
     ) -> dict[str, Any]:
         project = self.pm.get(project_id)
         if project is None and allow_unknown_project:
@@ -237,6 +271,7 @@ class TaskManager:
             assigned_agent=assigned_agent,
             status_source=status_source,
             scope_policy=scope_policy,
+            review_tier=review_tier,
         )
         title = validated["title"]
         description = validated["description"]
@@ -259,13 +294,14 @@ class TaskManager:
                 conn.execute(
                     "INSERT INTO tasks(task_id, project_id, title, description, priority, status, "
                     "status_source, assigned_agent, created_at, updated_at, source_handoff, "
-                    "report_path, notes, handoff_id, scope_policy) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "report_path, notes, handoff_id, scope_policy, review_tier) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         task_id, project_id, title, description or "", priority, status,
                         status_source, assigned_agent, timestamp, timestamp,
                         source_handoff, report_path, notes or "", handoff_id,
                         validated["scope_policy"],
+                        validated["review_tier"],
                     ),
                 )
                 conn.commit()
@@ -288,8 +324,9 @@ class TaskManager:
         task = self.get(task_id)
         if task is None:
             raise TaskError("not_found", f"任务不存在：{task_id}")
-        if "review_tier" in fields and fields["review_tier"] not in (None, "") and fields["review_tier"] not in REVIEW_TIERS:
-            raise TaskError("invalid_review_tier", "review_tier 只能是 lightweight 或 standard")
+        fields = dict(fields)
+        if "review_tier" in fields:
+            fields["review_tier"] = normalize_review_tier(fields["review_tier"])
         unknown = set(fields) - EDITABLE_FIELDS
         if unknown:
             raise TaskError("invalid_fields", f"不允许修改字段：{', '.join(sorted(unknown))}")
@@ -692,9 +729,7 @@ class TaskManager:
                         "任务已被其他客户端更新，请重新读取后再试",
                         {"expected_revision": expected, "current_revision": current, "task": dict(row)},
                     )
-                tier = str(row["review_tier"] or project_review_tier or "lightweight")
-                if tier not in REVIEW_TIERS:
-                    tier = "lightweight"
+                tier = effective_delivery_mode(dict(row), project_review_tier)
                 approval = None
                 if approval_id:
                     approval = self._approval_row(conn, str(approval_id))

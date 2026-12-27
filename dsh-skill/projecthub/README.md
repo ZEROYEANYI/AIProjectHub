@@ -1,6 +1,6 @@
 # projecthub skill
 
-把 `projecthub` 安装到 DSH 的用户级 skill 目录，让会话按需查看本机 ProjectHub 任务，并在用户明确交办后直接认领、执行和回交；认领不另问一次。仅查看时不认领。
+把 `projecthub` 安装到 Agent 的用户级 skill 目录，让会话按需查看本机 ProjectHub 任务，并在用户明确交办后按 **start → 实际工作 → finish** 用两次主要 CLI 调用完成接单到回交；仅查看时不认领，不后台轮询或自动接单。
 
 ## 要求
 
@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 ## 更新
 
-重复执行 `install.ps1` 即可覆盖 `SKILL.md`、`README.md` 与 `scripts\*.py`；不会动 skill 目录里的其他文件。
+重复执行 `install.ps1` 即可覆盖 `SKILL.md`、`APPENDIX.md`、`README.md` 与 `scripts\*.py`；不会动 skill 目录里的其他文件。`-Dest` 可用于同步 Codex、DSH、MiniMax 等已有安装副本，无需新增依赖。
 
 ## 卸载
 
@@ -37,21 +37,35 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1 -Yes   # 执行
 
 只会删除 `...\skills\projecthub` 这一个目录，并在删除前校验路径。
 
-## 用法
+## 用法（新版主路径）
+
+以下 `ph` 代表 `python <skill目录>\scripts\projecthub_client.py`。
 
 ```powershell
-python scripts\projecthub_client.py discover
-python scripts\projecthub_client.py projects
-python scripts\projecthub_client.py list --status 待执行
-python scripts\projecthub_client.py show AL-0001
-python scripts\projecthub_client.py preview AL-0001 --cwd E:\work\repo
-python scripts\projecthub_client.py claim AL-0001 --cwd E:\work\repo --yes `
-  --operation-id al-0001-20261130-1932-a1b2
-python scripts\projecthub_client.py report AL-0001 --cwd E:\work\repo --yes `
-  --operation-id al-0001-20261130-1 --summary "..." --check "..." --evidence ...
+# 只读：查看、审查、分析只执行这些
+ph list --status 待执行
+ph show AL-0001
+ph preview AL-0001 --cwd E:\work\repo
+
+# 用户明确要求执行后：一次接单，自动发现/匹配/核对/条件认领/读回
+ph start AL-0001 --cwd E:\work\repo
+# 其他执行者（卡片指派或实际执行者）加 --agent，例如 --agent Codex
+
+# 实际工作并自验后：一次自动生成报告、幂等回交并复读为待审查
+ph finish AL-0001 --cwd E:\work\repo --summary "修复了空值校验" `
+  --changed-file src\a.py --check "python -m unittest -> 12 passed" `
+  --unverified "未做跨平台实机"
 ```
 
-`claim` 必须显式传唯一的 `--operation-id`（建议“任务号-时间-随机后缀”），同一次领取重试时原样复用；省略会直接报错，不再自动生成。`claim` 与 `report` 没有 `--yes` 时只打印预览/待办并退出，不写 Hub。`--yes` 是提交开关；已交办且核对无冲突时直接用，不需要单独申请审批记录。`report` 的预览不会创建目录或报告文件。
+- `start` 自动生成并持久化本次唯一 operation ID；提交超时会先读回，未确认时原样重跑同一条命令会复用 ID，不重复认领。`finish` 同样自动保存回交 ID、revision 与内容指纹；同参数重复调用幂等。不要手改或删除用户级 `client-state` 记录。
+- `finish` 的 `--summary` 必填；`--changed-file`、`--check`、`--unverified`、`--evidence` 可重复。`--check` 只填实际执行结果（失败也如实写），未运行/跳过/计划写 `--unverified`，不能标成通过。
+- 成功时 `finish` 只输出任务号、待审查状态和报告路径；永远不会自动标已完成，验收由用户确认。
+- 任务可选择交付模式：**轻量**只有简短摘要与必要验证；**正式**要求至少一条实际检查结果和详细报告（含改动、证据、未验证项、风险）。旧任务继续继承项目原设置。模式不改变隔离、范围、并发或授权校验。
+- 支持无项目任务、未指派任务、显式 `--agent`、旧式 `--approval`/`--workspace` 授权、范围必填和返工重领；详细排障、旧接口与返工编辑见同目录按需阅读的 `APPENDIX.md`。
+
+## 旧接口（保留兼容）
+
+`discover`、`projects`、`list`、`show`、`preview`、`claim`、`scopes`、`discuss`、`verify`、`approve`、`report`、`delete`、`restore`、`archive` 全部保留。旧 `claim` 必须显式传唯一 `--operation-id` 且带 `--yes`；旧 `report` 同样需 `--operation-id`、`--summary`、`--yes`，预览阶段不建目录、不写文件。旧流程的手动操作、报告格式、授权绑定、范围冲突和阻塞回交不变。
 
 ## 端点发现
 
@@ -86,12 +100,14 @@ python scripts\projecthub_client.py report AL-0001 --cwd E:\work\repo --yes `
 - **`no_match` / `ambiguous_project` / `repo_outside`**：说明当前目录与登记项目对不上或有嵌套。请用户确认项目或目录，禁止擅自切项目。
 - **`cross_project`**：任务编号属于别的项目。停下请用户确认，不要跨项目领取。
 - **回交超时**：先 `show` 复读任务状态与备注，确认是否已受理；禁止换 operation id 盲重试。
+- **新版结果未确认**：`timeout_unconfirmed` 表示已提交但读回仍无法确认；服务恢复后原样重跑同一条 `start`/`finish`（同任务、同参数），客户端复用已存 ID 并先读回。
 - **报告被拒**：确认 `report_path`/证据都在 Hub 允许读取的根内、文件存在且不是 `.env`/密钥/`.git` 等敏感路径。同一 operation id 的摘要、报告路径或文件内容与已受理记录不一致时返回 `report_operation_conflict`；换新任务/新操作，不要改旧报告。
 
 ## 测试
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
+python tests\e2e_delivery.py
 ```
 
-测试用本地假 Hub，不依赖真实服务，也不会写真实数据库。
+单元测试用本地假 Hub，覆盖 start/finish、幂等、丢响应读回、两种交付模式、未指派/无项目、范围与返工。`e2e_delivery.py` 在临时目录复制源码并启动隔离真实 Hub，不依赖正式服务，也不会写真实数据库。

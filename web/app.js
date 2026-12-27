@@ -3,6 +3,10 @@
 const STATUSES = ["待规划", "待执行", "进行中", "待审查", "需返工", "待体验", "阻塞", "已完成", "已取消", "待核实"];
 const EDIT_STATUSES = ["待规划", "待执行", "进行中", "待审查", "待体验", "阻塞", "已完成", "已取消"];
 
+function deliveryLabel(value) {
+  return value === "standard" ? "正式" : "轻量";
+}
+
 // 导入的「待核实」不在可编辑列表里，但必须如实显示当前值，不能被下拉框吞成「待规划」。
 function statusOptions(current) {
   const list = EDIT_STATUSES.includes(current) ? EDIT_STATUSES : [current, ...EDIT_STATUSES];
@@ -1301,6 +1305,7 @@ function renderDetail(data) {
         <span class="muted">${t.status_source === "auto" ? "（随交接记录自动同步）" : "（人工设置）"}</span>
       </dd>
       <dt>优先级</dt><dd><span class="prio p-${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span></dd>
+      <dt>交付模式</dt><dd>${escapeHtml(deliveryLabel(t.delivery_mode || t.review_tier || project.review_tier))}</dd>
       <dt>执行 Agent</dt><dd>${escapeHtml(agentLabel(t.assigned_agent))}${agentBadge(t.assigned_agent)}${agentById(t.assigned_agent)?.note ? ` <span class="muted">${escapeHtml(agentById(t.assigned_agent).note)}</span>` : ""}</dd>
       <dt>创建时间</dt><dd>${escapeHtml(t.created_at)}</dd>
       <dt>更新时间</dt><dd>${escapeHtml(t.updated_at)}</dd>
@@ -1892,7 +1897,14 @@ async function openCreateDialog() {
   select.innerHTML = projectOptions + noneOption;
   // 有已登记项目时默认仍选第一个项目；只有开启策略且项目列表为空时才落到“无项目”。
   select.selectedIndex = projectOptions ? 0 : (state.taskPolicy ? 0 : -1);
+  syncDeliveryDefault();
   openDialog(document.getElementById("task-dialog"));
+}
+
+function syncDeliveryDefault() {
+  const projectId = document.getElementById("form-project").value;
+  const project = state.projects.find((item) => item.id === projectId);
+  document.getElementById("form-delivery").value = project?.review_tier === "standard" ? "standard" : "lightweight";
 }
 
 async function submitTaskForm(event) {
@@ -1919,6 +1931,7 @@ async function submitTaskForm(event) {
         priority: document.getElementById("form-priority").value,
         assigned_agent: document.getElementById("form-agent").value,
         status: document.getElementById("form-status").value,
+        review_tier: document.getElementById("form-delivery").value,
         notes: document.getElementById("form-notes").value.trim(),
       },
     });
@@ -2398,6 +2411,7 @@ function bindEvents() {
   document.getElementById("handoff-sync-btn").addEventListener("click", syncHandoffs);
   document.getElementById("handoff-project").addEventListener("change", loadHandoffs);
   document.getElementById("task-cancel").addEventListener("click", () => document.getElementById("task-dialog").close());
+  document.getElementById("form-project").addEventListener("change", syncDeliveryDefault);
   document.getElementById("task-form").addEventListener("submit", submitTaskForm);
   document.getElementById("detail-close").addEventListener("click", () => document.getElementById("detail-dialog").close());
 

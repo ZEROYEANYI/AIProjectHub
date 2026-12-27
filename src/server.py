@@ -39,7 +39,7 @@ from project_manager import ConfigError, ProjectManager  # noqa: E402
 from task_manager import TaskError, TaskManager  # noqa: E402
 
 APP_NAME = "ProjectHub"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.6.0"
 ENDPOINT_SCHEMA = 1
 MAX_BODY = 1 << 20
 MAX_INLINE_FILE = 10 << 20
@@ -552,6 +552,7 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
             task_policy = app.pm.task_policy()
             scope_policy = str(body.get("scope_policy") or
                                ("required" if task_policy.get("require_scopes") else "legacy"))
+            requested_tier = body.get("review_tier") if "review_tier" in body else body.get("delivery_mode")
             validated = app.tasks.validate_new(
                 title=str(body.get("title") or ""),
                 description=str(body.get("description") or ""),
@@ -559,6 +560,7 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
                 status=str(body.get("status") or "待执行"),
                 assigned_agent=str(body.get("assigned_agent") or "未指派"),
                 scope_policy=scope_policy,
+                review_tier=requested_tier,
             )
             policy = task_policy["allow_unregistered_projects"]
             resolved_id = project_id
@@ -594,6 +596,7 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
                     allow_unknown_project=policy,
                     code_prefix=(str(body["code_prefix"]) if body.get("code_prefix") else None),
                     scope_policy=validated["scope_policy"],
+                    review_tier=validated["review_tier"],
                 )
             except Exception:
                 # 只撤销本次请求新建的项目；其他并发配置修改与既有项目保持不变。
@@ -737,6 +740,8 @@ class ProjectHubHandler(BaseHTTPRequestHandler):
                         "notes", "report_path", "review_tier", "scope_policy", "rework_note",
                     ) if k in body
                 }
+                if "delivery_mode" in body and "review_tier" not in body:
+                    editable["review_tier"] = body["delivery_mode"]
                 if not editable:
                     raise TaskError("empty_update", "没有可更新的字段")
                 expected = _optional_int(body, "expected_revision")

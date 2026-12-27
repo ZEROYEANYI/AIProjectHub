@@ -23,6 +23,7 @@ $scriptDir = Join-Path $Dest "scripts"
 New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
 
 Copy-Item (Join-Path $Source "SKILL.md") (Join-Path $Dest "SKILL.md") -Force
+Copy-Item (Join-Path $Source "APPENDIX.md") (Join-Path $Dest "APPENDIX.md") -Force
 Copy-Item (Join-Path $Source "README.md") (Join-Path $Dest "README.md") -Force
 Get-ChildItem (Join-Path $Source "scripts\*.py") | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $scriptDir $_.Name) -Force

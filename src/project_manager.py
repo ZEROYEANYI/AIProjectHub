@@ -460,6 +460,7 @@ class ProjectManager:
                 "code_prefix": project["code_prefix"],
                 "description": project.get("description", ""),
                 "root": project["root"],
+                "review_tier": project["review_tier"],
                 **state,
             })
         return out
@@ -474,6 +475,7 @@ class ProjectManager:
             "code_prefix": project["code_prefix"],
             "description": project.get("description", ""),
             "root": project["root"],
+            "review_tier": project["review_tier"],
             **self.state(project, git_cache),
         }
 
