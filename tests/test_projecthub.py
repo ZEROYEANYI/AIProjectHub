@@ -2387,6 +2387,132 @@ class TaskRowActionTests(unittest.TestCase):
         self.assertIn("stopChild", tray)
 
 
+    def test_agent_filter_has_all_option_and_defaults_to_all(self) -> None:
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        self.assertIn('<select id="filter-agent"><option value="">全部</option></select>', html)
+        self.assertIn("/app.js?v=20261227d", html)
+        fill_start = app.index("function fillAgentSelect")
+        fill_end = app.index("function populateAgentSelects", fill_start)
+        fill = app[fill_start:fill_end]
+        self.assertIn("const includeAll = Boolean(options.includeAll);", fill)
+        self.assertIn('const allOption = includeAll ? ', fill)
+        self.assertIn('<option value="">', fill)
+        self.assertIn('options.allLabel || "全部"', fill)
+        self.assertIn("sel.innerHTML = allOption + list.map", fill)
+        self.assertIn("sel.value = includeAll ? current : (current || list[0]?.id || \"未指派\");", fill)
+        pop_start = fill_end
+        pop_end = app.index("function renderAgentSettings", pop_start)
+        populate = app[pop_start:pop_end]
+        self.assertIn('fillAgentSelect("filter-agent", { includeDisabled: true, includeAll: true, current: document.getElementById("filter-agent")?.value || "" });', populate)
+        # 只有任务筛选带「全部」；新建/编辑任务的执行者选择器仍默认到具体执行者。
+        self.assertNotIn("includeAll: true", populate.replace('fillAgentSelect("filter-agent", { includeDisabled: true, includeAll: true', ""))
+
+    def test_semantic_palette_and_action_hierarchy_are_wired(self) -> None:
+        with open(os.path.join(ROOT, "web", "style.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        for token in ("/style.css?v=20261227a", 'class="stat stat-violet"', 'class="stat stat-cyan"', 'class="stat stat-accent"', 'class="stat stat-warn"', 'class="stat stat-ok"', 'id="complete-review-btn" class="btn btn-review"', 'id="delete-completed-btn" class="btn btn-danger"'):
+            self.assertIn(token, html)
+        # 总览最近更新与任务行两个入口都使用翠绿完成按钮；其他状态操作仍保持次级样式。
+        self.assertEqual(app.count('class="btn btn-sm btn-success" data-complete-task='), 2)
+        self.assertNotIn('btn-sm btn-ghost" data-complete-task', app)
+        for token in ("--body-glow-2", "--body-glow-3", "--violet:", "--pink:", "--orange:", "--cyan:", ".stat-violet", ".stat-cyan", ".btn-primary {", "background: var(--btn-primary-bg)", "var(--btn-primary-shadow-hover)", ".btn-success {", ".btn-review {", ".btn-danger {", ".btn-undo {", 'html[data-theme="light"] .btn-success', 'html[data-theme="light"] .btn-review', 'html[data-theme="light"] .btn-undo', ".status.s-待规划", ".status.s-待执行", ".status.s-需返工", ".project-card::before", ".bulk-review-item:has(input:checked)"):
+            self.assertIn(token, css)
+        # 渐变按钮仍保留禁用态，键盘焦点和减少动态偏好不受影响。
+        for token in (".btn:disabled, .btn:disabled:hover", ":focus-visible", "@media (prefers-reduced-motion: reduce)"):
+            self.assertIn(token, css)
+
+    def test_direct_completion_updates_one_row_and_keeps_undo_visible(self) -> None:
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        with open(os.path.join(ROOT, "web", "style.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        start = app.index("async function completeTask(taskId)")
+        end = app.index("async function undoTask(taskId)", start)
+        complete = app[start:end]
+        self.assertIn("renderTaskSurfaces(taskId);", complete)
+        self.assertIn("pending: true", complete)
+        self.assertIn("ensureUndoTicker();", complete)
+        self.assertIn("btn.disabled = false", complete)
+        self.assertIn("rememberTaskListSignature();", complete)
+        self.assertNotIn("renderTaskList", complete)
+        self.assertNotIn("renderRecent", complete)
+        self.assertNotIn("innerHTML", complete)
+        self.assertNotIn("renderTaskSurfaces();", complete)
+        self.assertIn("function patchAnyTask(taskId, changes)", app)
+        self.assertIn("function taskListSignature(tasks, latest)", app)
+        self.assertIn("const signature = taskListSignature(data.tasks, state.latestByProject);", app)
+        self.assertIn("if (entry.pending) continue;", app)
+        refresh = app[app.index("function refreshTaskRow(taskId)"):app.index("function adjustOverviewTotals", app.index("function refreshTaskRow(taskId)"))]
+        self.assertIn("state.tasks = sortTasks(state.tasks);", refresh)
+        self.assertIn("function positionTaskRow(row, taskId)", refresh)
+        self.assertIn("body.insertBefore(row, following)", refresh)
+        self.assertIn("updated_at: localTimestamp()", complete)
+        self.assertIn("positionTaskRow(document.querySelector", complete)
+        self.assertNotIn("renderTaskList", refresh)
+        row = app[app.index("function taskRow(task)"):app.index("async function changeStatus", app.index("function taskRow(task)"))]
+        self.assertIn("const undoActive = Boolean(undo && undoLeft > 0);", row)
+        self.assertIn("undoActive", row)
+        self.assertIn('data-undo-task=', row)
+        self.assertIn(": canArchive", row)
+        # 撤回窗口内不再同时渲染归档按钮，两个按钮的宽度落在既有操作列内，无需扩大或裁切。
+        self.assertEqual(app.count('undo.pending ? " disabled" : ""'), 2)
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as fh:
+            self.assertIn("width:168px", fh.read())
+        self.assertIn(".btn:disabled, .btn:disabled:hover", css)
+
+    def test_direct_complete_does_not_move_focus_or_scroll(self) -> None:
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        self.assertNotIn("focusUndoButton", app)
+        start = app.index("async function completeTask")
+        end = app.index("/* ---------- 批量标记完成待审查", start)
+        complete = app[start:end]
+        for forbidden in ("focusUndoButton", ".focus(", "scrollIntoView", "scrollTo("):
+            self.assertNotIn(forbidden, complete)
+        # 直接完成仍保留乐观状态、条件写入和 10 秒逐项撤回。
+        for required in ("state.pendingStatus.set", "expected_status: before.status", "state.undo.set", "ensureUndoTicker", "renderTaskSurfaces"):
+            self.assertIn(required, complete)
+
+    def test_bulk_complete_review_allows_keeping_specific_tasks(self) -> None:
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8") as fh:
+            app = fh.read()
+        with open(os.path.join(ROOT, "web", "style.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        for token in ('id="complete-review-btn"', "全部完成待审查（0）", 'id="complete-review-dialog"', 'id="complete-review-all"', 'id="complete-review-none"', 'id="complete-review-list"', 'id="complete-review-summary"', 'id="complete-review-submit"', "取消勾选即可把对应任务保留", "全部保留"):
+            self.assertIn(token, html)
+        for token in ("openCompleteReviewDialog", "completeSelectedReviewTasks", "fetchAllReviewTasks", "selectedReviewIds", "updateBulkReviewControls", "setAllReviewChoices", "data-review-complete", "全部完成待审查（", "reviewCount", "正在标记完成…", "已勾选 ", "将标记完成，保留 "):
+            self.assertIn(token, app)
+        start = app.index("async function fetchAllReviewTasks")
+        end = app.index("/* ---------- 任务详情", start)
+        bulk = app[start:end]
+        for required in ('encodeURIComponent("待审查")', "limit=500&offset=", "data-review-complete=", "checked aria-label=", 'status: "已完成"', "expected_revision: task.revision", 'expected_status: "待审查"', "adjustOverviewTotals", "UNDO_WINDOW_MS", "failed.push"):
+            self.assertIn(required, bulk)
+        for token in (".bulk-review-list", ".bulk-review-item", ".bulk-review-toolbar", ".bulk-review-title", ".bulk-review-meta"):
+            self.assertIn(token, css)
+
+    def test_tray_auto_starts_service_and_exposes_autostart_option(self) -> None:
+        with open(os.path.join(ROOT, "scripts", "tray.ps1"), encoding="utf-8-sig") as fh:
+            tray = fh.read()
+        with open(os.path.join(ROOT, "scripts", "autostart.ps1"), encoding="utf-8-sig") as fh:
+            autostart = fh.read()
+        with open(os.path.join(ROOT, "scripts", "create-shortcut.ps1"), encoding="utf-8-sig") as fh:
+            shortcut = fh.read()
+        for token in ("[switch]$NoAutoStart", "autostart.ps1", "开机自启", "if (!$NoAutoStart) { Use-Hub -StartOnly }", "$autoStartItem.Add_Click", "autoStart = $autoStartItem.Checked"):
+            self.assertIn(token, tray)
+        for token in ('"ProjectHub Tray.lnk"', 'GetFolderPath("Startup")', '[ValidateSet("status", "enable", "disable")]', '"enable"', '"disable"', "-STA -File", "GetFullPath", "登录 Windows 后自动启动 ProjectHub 托盘与本地服务"):
+            self.assertIn(token, autostart)
+        self.assertIn("启动 ProjectHub 托盘并自动启动本地服务", shortcut)
+
+
 class SecurityTests(unittest.TestCase):
     """E. 安全：只读 Git 命令、默认回环、不启动 Agent。"""
 

@@ -105,6 +105,8 @@ $Include = @(
 
     "scripts\tray.ps1",
 
+    "scripts\autostart.ps1",
+
     "scripts\focus_task.ps1",
 
     "scripts\focus_task.vbs",

@@ -46,6 +46,8 @@ const state = {
   undo: new Map(),
   undoTimer: null,
   pendingStatus: new Map(),
+  bulkReviewTasks: [],
+  bulkReviewBusy: false,
   errorUntil: 0,
 };
 
@@ -566,16 +568,19 @@ function renderRecent() {
     box.innerHTML = `<div class="empty">没有可显示的最近任务。</div>`;
     return;
   }
-  box.innerHTML = tasks.map((t) => {
-    const undo = state.undo.get(t.task_id);
-    const left = undo ? Math.max(1, Math.ceil((undo.deadline - Date.now()) / 1000)) : 0;
-    const action = undo
-      ? `<button class="btn btn-sm btn-undo" data-undo-task="${escapeHtml(t.task_id)}" aria-label="撤回 ${escapeHtml(t.task_id)} 的完成操作，剩余 ${left} 秒">撤回（${left}s）</button>`
-      : COMPLETABLE_STATUSES.includes(t.status)
-        ? `<button class="btn btn-sm btn-ghost" data-complete-task="${escapeHtml(t.task_id)}" aria-label="直接完成 ${escapeHtml(t.task_id)}">直接完成</button>`
-        : "";
-    return `
-    <div class="recent-item">
+  box.innerHTML = tasks.map(recentItemHtml).join("");
+}
+
+function recentItemHtml(t) {
+  const undo = state.undo.get(t.task_id);
+  const left = undo ? Math.max(1, Math.ceil((undo.deadline - Date.now()) / 1000)) : 0;
+  const action = undo
+    ? `<button class="btn btn-sm btn-undo" data-undo-task="${escapeHtml(t.task_id)}"${undo.pending ? " disabled" : ""} aria-label="撤回 ${escapeHtml(t.task_id)} 的完成操作，剩余 ${left} 秒">撤回（${left}s）</button>`
+    : COMPLETABLE_STATUSES.includes(t.status)
+      ? `<button class="btn btn-sm btn-success" data-complete-task="${escapeHtml(t.task_id)}" aria-label="直接完成 ${escapeHtml(t.task_id)}">直接完成</button>`
+      : "";
+  return `
+    <div class="recent-item" data-recent-task="${escapeHtml(t.task_id)}">
       <span class="id">${escapeHtml(t.task_id)}</span>
       <span class="title">${escapeHtml(t.title)}</span>
       ${statusBadge(t.status)}
@@ -583,7 +588,29 @@ function renderRecent() {
       ${action}
       <button class="btn btn-sm btn-ghost" data-open-task="${escapeHtml(t.task_id)}">详情</button>
     </div>`;
-  }).join("");
+}
+
+function refreshRecentRow(taskId) {
+  const task = (state.recentPool || []).find((t) => t.task_id === taskId);
+  const row = document.querySelector(`.recent-item[data-recent-task="${CSS.escape(taskId)}"]`);
+  if (!task || !row) return null;
+  const holder = document.createElement("div");
+  holder.innerHTML = recentItemHtml(task).trim();
+  const next = holder.firstElementChild;
+  row.replaceWith(next);
+  return next;
+}
+
+function updateTaskTimestamps(task) {
+  const taskId = CSS.escape(task.task_id);
+  document.querySelectorAll(`tr[data-task-row="${taskId}"] .ttime`).forEach((el) => { el.textContent = task.updated_at || ""; });
+  document.querySelectorAll(`.recent-item[data-recent-task="${taskId}"] .time`).forEach((el) => { el.textContent = task.updated_at || ""; });
+}
+
+// 与服务端 updated_at 同格式，仅用于乐观阶段的同组排序；确认后会被服务端时间覆盖。
+function localTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 function findAnyTask(taskId) {
@@ -599,7 +626,30 @@ function replaceAnyTask(task) {
   if (j >= 0) state.recentPool[j] = task;
 }
 
-function renderTaskSurfaces() {
+// 直接完成/撤回只原地改两份数据副本，不整表替换；轮询拿到的原始顺序通过规范化签名比较。
+function patchAnyTask(taskId, changes) {
+  for (const list of [state.tasks, state.recentPool || []]) {
+    const task = list.find((t) => t.task_id === taskId);
+    if (task) Object.assign(task, changes);
+  }
+}
+
+function taskListSignature(tasks, latest) {
+  const ordered = (tasks || []).slice().sort((a, b) => (a.task_id < b.task_id ? -1 : a.task_id > b.task_id ? 1 : 0));
+  const stableLatest = Object.fromEntries(Object.entries(latest || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  return JSON.stringify({ tasks: ordered, latest: stableLatest });
+}
+
+function rememberTaskListSignature() {
+  state.tasksSignature = taskListSignature(state.tasks, state.latestByProject);
+}
+
+function renderTaskSurfaces(taskId = "") {
+  if (taskId) {
+    refreshTaskRow(taskId);
+    refreshRecentRow(taskId);
+    return;
+  }
   if (state.currentView === "tasks") renderTaskList();
   renderRecent();
 }
@@ -679,16 +729,18 @@ function fillAgentSelect(selectId, options = {}) {
   if (!sel) return;
   const current = options.current ?? sel.value;
   const includeDisabled = Boolean(options.includeDisabled);
+  const includeAll = Boolean(options.includeAll);
   const list = agentsAll().filter((a) => includeDisabled || a.enabled);
-  sel.innerHTML = list.map((a) => agentOptionHtml(a, current, includeDisabled && !a.enabled)).join("");
+  const allOption = includeAll ? `<option value="">${escapeHtml(options.allLabel || "全部")}</option>` : "";
+  sel.innerHTML = allOption + list.map((a) => agentOptionHtml(a, current, includeDisabled && !a.enabled)).join("");
   if (current && !list.some((a) => a.id === current)) {
     sel.insertAdjacentHTML("beforeend", `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)}（未登记）</option>`);
   }
-  sel.value = current || list[0]?.id || "未指派";
+  sel.value = includeAll ? current : (current || list[0]?.id || "未指派");
 }
 
 function populateAgentSelects() {
-  fillAgentSelect("filter-agent", { includeDisabled: true, current: document.getElementById("filter-agent")?.value || "" });
+  fillAgentSelect("filter-agent", { includeDisabled: true, includeAll: true, current: document.getElementById("filter-agent")?.value || "" });
   fillAgentSelect("form-agent", { current: document.getElementById("form-agent")?.value || "未指派" });
   const edit = document.getElementById("edit-agent");
   if (edit) fillAgentSelect("edit-agent", { includeDisabled: true, current: edit.value || "未指派" });
@@ -810,8 +862,15 @@ function filterParams() {
 
 function updateCompletedButton() {
   const count = state.overview?.totals?.done || 0;
+  const reviewCount = state.overview?.totals?.in_review || 0;
+  const completeReviewBtn = document.getElementById("complete-review-btn");
   const deleteBtn = document.getElementById("delete-completed-btn");
   const archiveBtn = document.getElementById("archive-completed-btn");
+  if (completeReviewBtn) {
+    completeReviewBtn.hidden = reviewCount <= 0;
+    completeReviewBtn.disabled = state.bulkReviewBusy || reviewCount <= 0;
+    completeReviewBtn.textContent = `全部完成待审查（${reviewCount}）`;
+  }
   if (deleteBtn) {
     deleteBtn.hidden = count <= 0;
     deleteBtn.textContent = `清理已完成（${count}）`;
@@ -1016,7 +1075,7 @@ async function loadTasks() {
     const data = await api("/api/tasks?" + query);
     state.latestByProject = data.latest_by_project || {};
     checkEditingConflict(data.tasks);
-    const signature = JSON.stringify({ tasks: data.tasks, latest: state.latestByProject });
+    const signature = taskListSignature(data.tasks, state.latestByProject);
     if (state.currentView !== "tasks" || query !== filterParams() || signature === state.tasksSignature) {
       clearError();
       return true;
@@ -1057,16 +1116,17 @@ function taskRow(task) {
   const archived = Boolean(task.archived_at);
   const canComplete = !archived && COMPLETABLE_STATUSES.includes(task.status);
   const canArchive = !archived && task.status === "已完成";
+  const undoActive = Boolean(undo && undoLeft > 0);
   const actions = [
     `<button class="btn btn-sm btn-ghost" data-open-task="${taskId}">详情</button>`,
-    canArchive
-      ? `<button class="btn btn-sm btn-ghost" data-archive-task="${taskId}" aria-label="归档 ${taskId}">归档任务</button>`
-      : canComplete
-        ? `<button class="btn btn-sm btn-ghost" data-complete-task="${taskId}" aria-label="直接完成 ${taskId}">直接完成</button>`
-        : "",
-    undo && undoLeft > 0
-      ? `<button class="btn btn-sm btn-undo" data-undo-task="${taskId}" title="恢复到「${escapeHtml(undo.prevStatus)}」" aria-label="撤回 ${taskId} 的完成操作，剩余 ${undoLeft} 秒">撤回（${undoLeft}s）</button>`
-      : "",
+    // 撤回窗口内让「撤回」优先占位，避免第三个按钮把操作列撑出容器；到期后再显示归档。
+    undoActive
+      ? `<button class="btn btn-sm btn-undo" data-undo-task="${taskId}"${undo.pending ? " disabled" : ""} title="恢复到「${escapeHtml(undo.prevStatus)}」" aria-label="撤回 ${taskId} 的完成操作，剩余 ${undoLeft} 秒">撤回（${undoLeft}s）</button>`
+      : canArchive
+        ? `<button class="btn btn-sm btn-ghost" data-archive-task="${taskId}" aria-label="归档 ${taskId}">归档任务</button>`
+        : canComplete
+          ? `<button class="btn btn-sm btn-success" data-complete-task="${taskId}" aria-label="直接完成 ${taskId}">直接完成</button>`
+          : "",
   ].filter(Boolean).join("");
   return `
     <tr data-task-row="${taskId}">
@@ -1114,7 +1174,25 @@ function refreshTaskRow(taskId) {
   holder.innerHTML = taskRow(task).trim();
   const next = holder.firstElementChild;
   row.replaceWith(next);
+  positionTaskRow(next, taskId);
   return next;
+}
+
+function positionTaskRow(row, taskId) {
+  // 只移动这一行到正确的排序位置，其他行和滚动位置保持不动。
+  if (!row) return row;
+  const body = row.parentElement;
+  if (!body) return row;
+  state.tasks = sortTasks(state.tasks);
+  const index = state.tasks.findIndex((t) => t.task_id === taskId);
+  let following = null;
+  for (const other of state.tasks.slice(index + 1)) {
+    const candidate = body.querySelector(`tr[data-task-row="${CSS.escape(other.task_id)}"]`);
+    if (candidate) { following = candidate; break; }
+  }
+  if (following && row.nextElementSibling !== following) body.insertBefore(row, following);
+  else if (!following && body.lastElementChild !== row) body.appendChild(row);
+  return row;
 }
 
 function adjustOverviewTotals(fromStatus, toStatus) {
@@ -1147,13 +1225,13 @@ function undoExpire() {
   const now = Date.now();
   const expired = [];
   for (const [taskId, entry] of state.undo) {
+    if (entry.pending) continue;
     if (now >= entry.deadline) {
       state.undo.delete(taskId);
       expired.push(taskId);
     }
   }
-  expired.forEach((taskId) => refreshTaskRow(taskId));
-  if (expired.length) renderRecent();
+  expired.forEach((taskId) => renderTaskSurfaces(taskId));
   stopUndoTickerIfIdle();
 }
 
@@ -1177,22 +1255,19 @@ function ensureUndoTicker() {
   state.undoTimer = setInterval(undoTick, 250);
 }
 
-function focusUndoButton(taskId) {
-  const buttons = [...document.querySelectorAll(`[data-undo-task="${CSS.escape(taskId)}"]`)];
-  const btn = buttons.find((b) => b.offsetParent !== null) || buttons[0];
-  if (btn) btn.focus();
-}
-
 async function completeTask(taskId) {
   const task = findAnyTask(taskId);
   if (!task || !COMPLETABLE_STATUSES.includes(task.status)) return;
-  const before = { status: task.status, revision: task.revision };
-  state.pendingStatus.set(taskId, { status: "已完成", revision: (Number(task.revision) || 0) + 1 });
-  task.status = "已完成";
-  task.revision = (Number(task.revision) || 0) + 1;
+  const before = { status: task.status, revision: task.revision, updated_at: task.updated_at };
+  const nextRevision = (Number(task.revision) || 0) + 1;
+  state.pendingStatus.set(taskId, { status: "已完成", revision: nextRevision });
+  patchAnyTask(taskId, { status: "已完成", revision: nextRevision, updated_at: localTimestamp() });
   state.undo.delete(taskId);
-  renderTaskSurfaces();
+  // 先占住撤回按钮并禁用；服务端确认后只解锁，不重新渲染这一行。
+  state.undo.set(taskId, { prevStatus: before.status, revision: nextRevision, deadline: Date.now() + UNDO_WINDOW_MS, pending: true });
+  renderTaskSurfaces(taskId);
   adjustOverviewTotals(before.status, "已完成");
+  ensureUndoTicker();
   try {
     const data = await api(`/api/tasks/${encodeURIComponent(taskId)}`, {
       method: "PATCH",
@@ -1200,20 +1275,25 @@ async function completeTask(taskId) {
     });
     state.pendingStatus.delete(taskId);
     replaceAnyTask(data.task);
-    state.undo.set(taskId, {
-      prevStatus: before.status,
-      revision: data.task.revision,
-      deadline: Date.now() + UNDO_WINDOW_MS,
-    });
-    renderTaskSurfaces();
-    ensureUndoTicker();
-    focusUndoButton(taskId);
+    const entry = state.undo.get(taskId);
+    if (entry) {
+      entry.pending = false;
+      entry.revision = data.task.revision;
+      entry.deadline = Date.now() + UNDO_WINDOW_MS;
+    }
+    document.querySelectorAll(`[data-undo-task="${CSS.escape(taskId)}"]`).forEach((btn) => { btn.disabled = false; });
+    updateTaskTimestamps(data.task);
+    positionTaskRow(document.querySelector(`#task-rows tr[data-task-row="${CSS.escape(taskId)}"]`), taskId);
+    rememberTaskListSignature();
     toast(`${taskId} 已完成，10 秒内可撤回`);
     loadOverview();
   } catch (err) {
     state.pendingStatus.delete(taskId);
-    replaceAnyTask({ ...task, status: before.status, revision: before.revision });
-    renderTaskSurfaces();
+    const entry = state.undo.get(taskId);
+    if (entry && entry.pending) state.undo.delete(taskId);
+    replaceAnyTask({ ...task, status: before.status, revision: before.revision, updated_at: before.updated_at });
+    renderTaskSurfaces(taskId);
+    stopUndoTickerIfIdle();
     adjustOverviewTotals("已完成", before.status);
     showError(`完成 ${taskId} 失败：${err.message}`);
   }
@@ -1221,11 +1301,10 @@ async function completeTask(taskId) {
 
 async function undoTask(taskId) {
   const entry = state.undo.get(taskId);
-  if (!entry) return;
+  if (!entry || entry.pending) return;
   if (Date.now() >= entry.deadline) {
     state.undo.delete(taskId);
-    refreshTaskRow(taskId);
-    renderRecent();
+    renderTaskSurfaces(taskId);
     stopUndoTickerIfIdle();
     return;
   }
@@ -1237,14 +1316,17 @@ async function undoTask(taskId) {
       body: { status: entry.prevStatus, expected_revision: entry.revision, expected_status: "已完成" },
     });
     state.undo.delete(taskId);
+    stopUndoTickerIfIdle();
     replaceAnyTask(data.task);
-    renderTaskSurfaces();
+    renderTaskSurfaces(taskId);
+    rememberTaskListSignature();
     adjustOverviewTotals("已完成", entry.prevStatus);
     toast(`${taskId} 已撤回为「${entry.prevStatus}」`);
     loadOverview();
   } catch (err) {
     if (err.code === "version_conflict" || err.code === "status_conflict") {
       state.undo.delete(taskId);
+      stopUndoTickerIfIdle();
       await loadTasks();
       await loadOverview();
       showError(`任务已变化，未撤回：${err.message}`);
@@ -1253,6 +1335,163 @@ async function undoTask(taskId) {
       showError(`撤回 ${taskId} 失败：${err.message}`);
       buttons.forEach((b) => { if (b.isConnected) b.disabled = false; });
     }
+  }
+}
+
+/* ---------- 批量标记完成待审查 ---------- */
+
+async function fetchAllReviewTasks() {
+  const tasks = [];
+  let offset = 0;
+  while (true) {
+    const data = await api("/api/tasks?status=" + encodeURIComponent("待审查") + "&limit=500&offset=" + offset);
+    const batch = data.tasks || [];
+    tasks.push(...batch);
+    if (batch.length < 500) break;
+    offset += batch.length;
+  }
+  return sortTasks(tasks.filter((t) => t.status === "待审查" && !t.archived_at));
+}
+
+function selectedReviewIds() {
+  return [...document.querySelectorAll("#complete-review-list input[data-review-complete]:checked")]
+    .map((input) => input.dataset.reviewComplete);
+}
+
+function updateBulkReviewControls() {
+  const tasks = state.bulkReviewTasks || [];
+  const boxes = [...document.querySelectorAll("#complete-review-list input[data-review-complete]")];
+  const selected = boxes.filter((box) => box.checked).length;
+  const kept = Math.max(0, tasks.length - selected);
+  const busy = state.bulkReviewBusy;
+  const allBtn = document.getElementById("complete-review-all");
+  const noneBtn = document.getElementById("complete-review-none");
+  const cancelBtn = document.getElementById("complete-review-cancel");
+  const submitBtn = document.getElementById("complete-review-submit");
+  const summary = document.getElementById("complete-review-summary");
+  boxes.forEach((box) => { box.disabled = busy; });
+  if (allBtn) allBtn.disabled = busy || !tasks.length || selected === tasks.length;
+  if (noneBtn) noneBtn.disabled = busy || !tasks.length || selected === 0;
+  if (cancelBtn) cancelBtn.disabled = busy;
+  if (submitBtn) {
+    submitBtn.disabled = busy || selected === 0;
+    submitBtn.textContent = busy ? "正在标记完成…" : (selected ? "标记完成 " + selected + " 个" : "标记完成");
+  }
+  if (summary) {
+    summary.textContent = tasks.length
+      ? "已勾选 " + selected + " 个将标记完成，保留 " + kept + " 个待审查"
+      : "";
+  }
+  updateCompletedButton();
+}
+
+function renderBulkReviewList() {
+  const list = document.getElementById("complete-review-list");
+  const tasks = state.bulkReviewTasks || [];
+  if (!list) return;
+  if (!tasks.length) {
+    list.innerHTML = '<div class="empty">当前没有待审查任务。</div>';
+    updateBulkReviewControls();
+    return;
+  }
+  list.innerHTML = tasks.map((task) => {
+    const project = state.projects.find((item) => item.id === task.project_id);
+    const projectName = project ? project.name : (task.project_id ? task.project_id + "（未登记）" : "（无项目）");
+    const id = escapeHtml(task.task_id);
+    const meta = [projectName, "revision " + (task.revision ?? 0), task.updated_at || ""].filter(Boolean).join(" · ");
+    return '<label class="bulk-review-item">' +
+      '<input type="checkbox" data-review-complete="' + id + '" checked aria-label="标记完成 ' + id + ' ' + escapeHtml(task.title) + '">' +
+      '<span class="bulk-review-main"><span class="bulk-review-id">' + id + '</span><span class="bulk-review-title">' + escapeHtml(task.title) + '</span></span>' +
+      '<span class="bulk-review-meta">' + escapeHtml(meta) + '</span>' +
+      '</label>';
+  }).join("");
+  updateBulkReviewControls();
+}
+
+function setAllReviewChoices(checked) {
+  if (state.bulkReviewBusy) return;
+  document.querySelectorAll("#complete-review-list input[data-review-complete]").forEach((box) => {
+    box.checked = checked;
+  });
+  updateBulkReviewControls();
+}
+
+async function openCompleteReviewDialog(trigger) {
+  const dialog = document.getElementById("complete-review-dialog");
+  if (!dialog || dialog.open) return;
+  state.bulkReviewTasks = [];
+  state.bulkReviewBusy = false;
+  const list = document.getElementById("complete-review-list");
+  const summary = document.getElementById("complete-review-summary");
+  if (list) list.innerHTML = '<div class="empty">正在读取待审查任务…</div>';
+  if (summary) summary.textContent = "正在读取…";
+  ["complete-review-all", "complete-review-none", "complete-review-cancel", "complete-review-submit"].forEach((id) => {
+    const button = document.getElementById(id);
+    if (button) button.disabled = true;
+  });
+  updateCompletedButton();
+  openDialog(dialog, trigger);
+  try {
+    const tasks = await fetchAllReviewTasks();
+    if (!dialog.open) return;
+    state.bulkReviewTasks = tasks;
+    renderBulkReviewList();
+  } catch (err) {
+    if (!dialog.open) return;
+    state.bulkReviewTasks = [];
+    if (list) list.innerHTML = '<div class="empty error">读取待审查任务失败：' + escapeHtml(err.message) + '</div>';
+    updateBulkReviewControls();
+    showError("读取待审查任务失败：" + err.message);
+  }
+}
+
+async function completeSelectedReviewTasks() {
+  if (state.bulkReviewBusy) return;
+  const selected = new Set(selectedReviewIds());
+  if (!selected.size) return;
+  const dialog = document.getElementById("complete-review-dialog");
+  const tasks = (state.bulkReviewTasks || []).filter((task) => selected.has(task.task_id));
+  state.bulkReviewBusy = true;
+  updateBulkReviewControls();
+  const completed = [];
+  const failed = [];
+  try {
+    for (const task of tasks) {
+      try {
+        const data = await api("/api/tasks/" + encodeURIComponent(task.task_id), {
+          method: "PATCH",
+          body: { status: "已完成", expected_revision: task.revision, expected_status: "待审查" },
+        });
+        state.pendingStatus.delete(task.task_id);
+        replaceAnyTask(data.task);
+        state.undo.set(task.task_id, {
+          prevStatus: "待审查",
+          revision: data.task.revision,
+          deadline: Date.now() + UNDO_WINDOW_MS,
+        });
+        completed.push(task.task_id);
+        adjustOverviewTotals("待审查", "已完成");
+      } catch (err) {
+        failed.push(task.task_id + "：" + err.message);
+      }
+    }
+  } finally {
+    state.bulkReviewBusy = false;
+    if (dialog && dialog.open) dialog.close();
+    if (completed.length) {
+      renderTaskSurfaces();
+      ensureUndoTicker();
+    }
+    updateCompletedButton();
+    await loadTasks();
+    await loadOverview();
+    updateCompletedButton();
+  }
+  if (failed.length) {
+    showError("已标记完成 " + completed.length + " 个；" + failed.length + " 个未完成并保留待审查：" + failed.slice(0, 3).join("；"));
+    if (completed.length) toast("已完成 " + completed.length + " 个，10 秒内可逐项撤回");
+  } else if (completed.length) {
+    toast("已将 " + completed.length + " 个待审查任务标为已完成，10 秒内可逐项撤回");
   }
 }
 
@@ -2380,6 +2619,15 @@ function bindEvents() {
     if (toggleBtn) toggleAgent(toggleBtn.dataset.agentToggle);
   });
   document.getElementById("new-task-btn").addEventListener("click", openCreateDialog);
+  document.getElementById("complete-review-btn").addEventListener("click", (event) => openCompleteReviewDialog(event.currentTarget));
+  document.getElementById("complete-review-all").addEventListener("click", () => setAllReviewChoices(true));
+  document.getElementById("complete-review-none").addEventListener("click", () => setAllReviewChoices(false));
+  document.getElementById("complete-review-list").addEventListener("change", updateBulkReviewControls);
+  document.getElementById("complete-review-cancel").addEventListener("click", () => document.getElementById("complete-review-dialog").close());
+  document.getElementById("complete-review-submit").addEventListener("click", completeSelectedReviewTasks);
+  document.getElementById("complete-review-dialog").addEventListener("cancel", (event) => {
+    if (state.bulkReviewBusy) event.preventDefault();
+  });
   document.getElementById("delete-completed-btn").addEventListener("click", deleteCompletedTasks);
   document.getElementById("archive-completed-btn").addEventListener("click", archiveCompletedTasks);
   document.getElementById("allow-unregistered").addEventListener("change", (event) => {

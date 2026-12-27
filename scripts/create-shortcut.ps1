@@ -3,7 +3,8 @@
 .SYNOPSIS
   在桌面创建 ProjectHub 快捷方式。
 .DESCRIPTION
-  快捷方式调用 scripts/launch.ps1：服务未运行时后台启动，再打开浏览器。
+  普通快捷方式调用 scripts/launch.ps1：服务未运行时后台启动，再打开浏览器。
+  -Tray 创建托盘快捷方式：双击立即启动托盘并自动在后台启动本地服务（不自动开浏览器）。
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\create-shortcut.ps1
 .EXAMPLE
@@ -58,7 +59,7 @@ $shortcut.Arguments = $Arguments
 $shortcut.WorkingDirectory = $Root
 $shortcut.WindowStyle = 7
 $shortcut.IconLocation = $IconForShortcut + ",0"
-$shortcut.Description = "启动 ProjectHub 并打开本地管理面板"
+$shortcut.Description = if ($Tray) { "启动 ProjectHub 托盘并自动启动本地服务" } else { "启动 ProjectHub 并打开本地管理面板" }
 $shortcut.Save()
 
 Write-Host "[ProjectHub] 已创建快捷方式：$ShortcutPath"

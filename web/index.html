@@ -17,7 +17,7 @@
       document.documentElement.dataset.themeChoice = choice;
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=20261206a">
+  <link rel="stylesheet" href="/style.css?v=20261227a">
 </head>
 <body>
   <header class="topbar">
@@ -61,8 +61,8 @@
     <!-- 总览 -->
     <section id="view-overview" class="view">
       <div class="stat-grid">
-        <article class="stat"><span class="stat-label">项目</span><strong id="stat-projects">–</strong></article>
-        <article class="stat"><span class="stat-label">任务总数</span><strong id="stat-tasks">–</strong></article>
+        <article class="stat stat-violet"><span class="stat-label">项目</span><strong id="stat-projects">–</strong></article>
+        <article class="stat stat-cyan"><span class="stat-label">任务总数</span><strong id="stat-tasks">–</strong></article>
         <article class="stat stat-accent"><span class="stat-label">进行中</span><strong id="stat-progress">–</strong></article>
         <article class="stat stat-warn"><span class="stat-label">待审查</span><strong id="stat-review">–</strong></article>
         <article class="stat stat-ok"><span class="stat-label">已完成</span><strong id="stat-done">–</strong></article>
@@ -98,7 +98,8 @@
         <h2>任务</h2>
         <div class="actions">
           <button id="sync-handoff-btn" class="btn btn-ghost" type="button">同步交接记录</button>
-          <button id="delete-completed-btn" class="btn btn-ghost" type="button" hidden>清理已完成（0）</button>
+          <button id="complete-review-btn" class="btn btn-review" type="button" hidden>全部完成待审查（0）</button>
+          <button id="delete-completed-btn" class="btn btn-danger" type="button" hidden>清理已完成（0）</button>
           <button id="archive-completed-btn" class="btn btn-ghost" type="button" hidden>归档已完成（0）</button>
           <button id="task-backups-btn" class="btn btn-ghost" type="button">备份记录</button>
           <button id="new-task-btn" class="btn btn-primary" type="button">＋ 新建任务</button>
@@ -358,6 +359,22 @@
     <p class="hint">备份只保存在本机 <code>data/backups/tasks</code>，包含任务正文和已有报告，不上传、不扫描项目文件。</p>
   </dialog>
 
+  <!-- 批量标记完成待审查 -->
+  <dialog id="complete-review-dialog" class="dialog dialog-wide" aria-labelledby="complete-review-title">
+    <h2 id="complete-review-title">批量标记完成待审查任务</h2>
+    <p class="hint">范围：全部项目中尚未归档、未删除的「待审查」任务。默认全部勾选；取消勾选即可把对应任务保留在「待审查」。</p>
+    <div class="bulk-review-toolbar">
+      <button class="btn btn-sm btn-ghost" id="complete-review-all" type="button">全选</button>
+      <button class="btn btn-sm btn-ghost" id="complete-review-none" type="button">全部保留</button>
+      <span class="muted" id="complete-review-summary" aria-live="polite"></span>
+    </div>
+    <div id="complete-review-list" class="bulk-review-list"></div>
+    <div class="dialog-actions">
+      <button class="btn btn-ghost" id="complete-review-cancel" type="button">取消</button>
+      <button class="btn btn-primary" id="complete-review-submit" type="button" disabled>标记完成</button>
+    </div>
+  </dialog>
+
   <dialog id="detail-dialog" class="dialog dialog-wide">
     <div class="dialog-head">
       <h2 id="detail-title">任务详情</h2>
@@ -367,6 +384,6 @@
     <div id="detail-body" class="detail-body"><div class="empty">读取中…</div></div>
   </dialog>
 
-  <script src="/app.js?v=20261206a"></script>
+    <script src="/app.js?v=20261227d"></script>
 </body>
 </html>

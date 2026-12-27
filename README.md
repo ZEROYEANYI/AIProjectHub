@@ -117,6 +117,8 @@ ProjectHub\
 │   ├── start.ps1              # 检查环境 → 初始化 → 前台启动
 │   ├── stop.ps1               # 停止配置端口上的 ProjectHub 服务
 │   ├── launch.ps1             # 供快捷方式调用：按需后台启动并开浏览器
+│   ├── tray.ps1               # 托盘：启动时自动后台启动本地服务，菜单可切换开机自启
+│   ├── autostart.ps1          # 当前用户开机自启（启动文件夹快捷方式）的查看/启用/禁用
 │   ├── create-shortcut.ps1    # 创建桌面快捷方式
 │   ├── build-dist.ps1         # 按明确清单制作 Windows 分发包
 │   ├── backup.ps1             # 在线备份数据库 + 配置
@@ -293,6 +295,12 @@ Copy-Item config\projects.example.json config\projects.json
 - **轻量**用于小型修复、文案、美术微调：报告为“交付摘要”，只需简短摘要与必要验证。**正式**用于复杂开发、关键逻辑、发布验收：报告为“交付报告”，包含摘要、改动文件、检查结果、未验证项、证据与剩余风险，且至少一条 `--check` 必须是实际执行结果。两种模式都复用原 `review_tier`、范围、授权、项目隔离和并发保护，没有新增工作流配置系统。
 - `projecthub_client.py` 新增 `start <任务号>`：一次完成端点发现/兼容检查、项目目录匹配、执行者核对、状态/revision/范围/授权校验、条件认领并读回，输出精简任务简报。`finish <任务号> --summary ...` 自动生成报告、保存并复用幂等 operation ID、条件回交并复读为「待审查」，成功只输出任务号、状态与报告路径。只回交待审查，绝不自动标已完成；未运行的测试只能写 `--unverified`，不能当作通过。
 - 新版客户端的幂等记录在用户级端点目录旁 `client-state`，按实例/任务/实际目录/执行者隔离并用进程锁串行化；响应丢失会先读回，未确认时原样重跑复用既有 ID。`claim`、`report`、`approve`、`scopes` 等旧 CLI/API、手动操作、跨平台路径与同卡返工历史全部保留。
+
+### 4.9 任务行直接完成与批量完成待审查
+
+- 点击任务行的「直接完成」仍在本地先乐观更新，并用 `expected_revision` + `expected_status` 条件写入，成功后 10 秒内可逐项撤回；**不再把焦点移到已完成行，也不会自动滚回或跳转到该任务**，连续处理多行时列表视口保持在原位置。
+- 任务页「全部完成待审查（N）」按钮只在存在待审查任务时显示。点击后读取全部项目、未归档、未删除的待审查任务清单；默认全部勾选，可取消勾选需要保留的任务，或用「全部保留 / 全选」快速调整。摘要实时显示“将标记完成 X 个、保留 Y 个待审查”。
+- 确认后只对仍勾选的任务逐个条件更新为「已完成」，继续校验状态与 revision；外部修改冲突的项不会被覆盖，会留在待审查并报告失败任务。成功项沿用同一套 10 秒逐项撤回；不会自动标其他状态任务为完成。
 
 ## 5. AI-HANDOFF 适配方式
 
@@ -530,7 +538,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File dsh-skill\projecthub\scripts
 
 ## Windows 托盘入口（可选）
 
-在 ProjectHub 目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create-shortcut.ps1 -Tray`，创建桌面快捷方式 `ProjectHub Tray`。双击后在通知区（可能在 `^` 里）找到青紫图标。托盘可查看服务、打开管理面板或任务列表、启动本地服务。打开托盘不会自动启动服务或打开网页；退出托盘不停止服务。默认不随 Windows 自启。
+在 ProjectHub 目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create-shortcut.ps1 -Tray`，创建桌面快捷方式 `ProjectHub Tray`。**双击该快捷方式会立即在后台自动启动当前目录的本地服务，无需再点托盘图标**；随后可在通知区（可能在 `^` 里）找到青紫图标，单击或双击托盘打开管理面板或任务列表。启动托盘本身不自动打开浏览器；退出托盘不停止服务。普通 `ProjectHub.lnk` 仍调用 `launch.ps1`，自动启动服务并打开浏览器。
+
+- **开机自启选项**：右键托盘图标勾选「开机自启」。启用后在当前用户的 Windows `启动` 文件夹创建 `ProjectHub Tray.lnk`，指向当前目录的 `scripts\tray.ps1`；登录后托盘自动启动本地服务，不打开浏览器。再次点击取消勾选即移除该快捷方式。只影响当前用户、不需要管理员权限、不写注册表；默认关闭，升级或重开兼容旧托盘。
+- 也可从命令行查看或切换同一选项：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\autostart.ps1`（status）、`-Action enable`、`-Action disable`。脚本只管理当前目录对应的 `ProjectHub Tray.lnk`；分发/移动项目目录后请重新设置。
 
 ## 13. 通知定位、归档、备份与设置（HUB-0010）
 
@@ -538,7 +549,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File dsh-skill\projecthub\scripts
 - **托盘降级**：`scripts/tray.ps1` 增加「打开待查看任务（N）」，有未回执请求时出现在托盘菜单；点击打开 `#focus=<request_id>&task=<task_id>`。托盘只提示，不授予执行权。
 - **用户级通知注册**：`scripts/register_toast.ps1` 写 HKCU 协议 `projecthub://` 与开始菜单 AUMID 快捷方式，协议入口使用 `wscript.exe //B`，不闪控制台；`scripts/unregister_toast.ps1` 只删这两项。带空格路径已在干净目录验证。
 - **归档/恢复**：任务详情可归档或从归档恢复，保留编号、状态、报告；归档任务默认不出现在任务列表和最近更新，筛选栏勾选「归档区」查看；进行中任务拒绝归档（409 `task_in_progress`）。
-- **最近更新快捷操作**：总览「最近更新」每条任务也可直接完成；完成后同一行出现「撤回（Ns）」，10 秒内可恢复原状态。
+- **最近更新快捷操作**：总览「最近更新」每条任务也可直接完成；完成后同一行出现「撤回（Ns）」，10 秒内可恢复原状态。任务页直接完成不转移焦点、不自动跳转；批量完成待审查的保留选择与逐项撤回见 4.9。
 - **任务备份**：详情「备份任务」写 `data/backups/tasks/<backup_id>/backup.json` 与 `report.md`，记录任务快照、报告 SHA-256、缺失文件。任务页「备份记录」可预览并恢复；恢复总是创建新任务编号，原编号冲突也不覆盖，报告复制到新任务目录。
 - **设置页**：顶栏「设置」集中安全策略、三个任务开关与「桌面弹出提醒」开关。轻量 = 允许无项目任务 + 允许 AI 授权删除；标准 = 关闭两项放行并要求新任务声明范围。设置写入 `config/projects.json` 的 `task_policy`。
 

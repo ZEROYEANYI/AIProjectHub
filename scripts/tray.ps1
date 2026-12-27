@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([switch]$SmokeTest)
+param([switch]$SmokeTest, [switch]$NoAutoStart)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -11,6 +11,7 @@ $configPath = Join-Path $root 'config\projects.json'
 $runtimePath = Join-Path $root 'logs\instance.json'
 $launchPath = Join-Path $PSScriptRoot 'launch.ps1'
 $stopPath = Join-Path $PSScriptRoot 'stop.ps1'
+$autoStartPath = Join-Path $PSScriptRoot 'autostart.ps1'
 $iconPath = Join-Path $PSScriptRoot 'projecthub-brand.ico'
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if (!(Test-Path -LiteralPath $launchPath -PathType Leaf)) { throw 'ProjectHub launcher missing.' }
@@ -84,6 +85,12 @@ try {
     $startItem = $menu.Items.Add('启动本地服务')
     $stopItem = $menu.Items.Add('停止本地服务')
     $stopItem.Enabled = $false
+    $autoStartItem = $menu.Items.Add('开机自启')
+    $autoStartItem.Checked = $false
+    try {
+        $autoStartState = & $powerShell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $autoStartPath -Action status 2>$null
+        $autoStartItem.Checked = (($autoStartState -join '').Trim() -eq 'enabled')
+    } catch {}
     [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
     $exitItem = $menu.Items.Add('退出托盘（服务继续运行）')
     $tray = New-Object Windows.Forms.NotifyIcon
@@ -98,6 +105,7 @@ try {
         service = 'checking'; base = $null; version = $null; work = $null; focusWork = $null; focusRequest = $null; urls = @(); cursor = 0
         next = [DateTime]::MinValue; child = $null; destination = $null
         stopping = $false; stopChild = $null
+        autoStartBusy = $false
         smokeUntil = [DateTime]::UtcNow.AddSeconds(7)
     }
     function Notify-Tray([string]$message) {
@@ -168,6 +176,25 @@ try {
             $state.stopChild = $null
             $state.next = [DateTime]::MinValue
             Notify-Tray '无法运行停止脚本。'
+        }
+    })
+    $autoStartItem.Add_Click({
+        if ($state.autoStartBusy) { return }
+        $wantEnabled = -not $autoStartItem.Checked
+        $action = if ($wantEnabled) { 'enable' } else { 'disable' }
+        $state.autoStartBusy = $true
+        $autoStartItem.Enabled = $false
+        try {
+            & $powerShell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $autoStartPath -Action $action 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "退出码 $LASTEXITCODE" }
+            $autoStartItem.Checked = $wantEnabled
+            if ($wantEnabled) { Notify-Tray '已开启开机自启：登录后将自动启动托盘和本地服务。' }
+            else { Notify-Tray '已关闭开机自启。' }
+        } catch {
+            Notify-Tray ('设置开机自启失败：' + $_.Exception.Message)
+        } finally {
+            $state.autoStartBusy = $false
+            $autoStartItem.Enabled = $true
         }
     })
     $tray.Add_DoubleClick({ Use-Hub '/' })
@@ -244,10 +271,11 @@ try {
         }
     })
     $timer.Start()
+    if (!$NoAutoStart) { Use-Hub -StartOnly }
     [Windows.Forms.Application]::Run($ui)
     if ($SmokeTest) {
         if ($state.error) { throw $state.error }
-        [ordered]@{ tray = $tray.Visible; brandIconLoaded = $ownsIcon; icon = $iconPath; root = $root; service = $state.service; url = $state.base; version = $state.version; menu = @($menu.Items | ForEach-Object Text) } | ConvertTo-Json -Compress
+        [ordered]@{ tray = $tray.Visible; brandIconLoaded = $ownsIcon; icon = $iconPath; root = $root; service = $state.service; url = $state.base; version = $state.version; autoStart = $autoStartItem.Checked; menu = @($menu.Items | ForEach-Object Text) } | ConvertTo-Json -Compress
     }
 } finally {
     if ($timer) { $timer.Stop(); $timer.Dispose() }
